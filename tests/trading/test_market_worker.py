@@ -24,9 +24,10 @@ from src.trading.market_worker import (
     ReplayResult,
     judge_candle,
     replay,
+    signal_settings_at,
 )
 from src.trading.paper import PaperTrade
-from src.trading.signals import CrossState, OverState, SignalSettings
+from src.trading.signals import CrossState, OverState, SignalSettings, Threshold
 
 MACD_TYPES = (IndicatorType.MACD_SHORT, IndicatorType.MACD_MID, IndicatorType.MACD_LONG)
 
@@ -637,6 +638,7 @@ class FakeLive:
         states: dict[IndicatorType, IndicatorInfo],
         allow_buy: bool,
         entry_allowed: bool,
+        stochastic_entry_max: float,
     ) -> None:
         self.calls.append((market, market_id, candle, allow_buy))
         self.entry_allowed.append(entry_allowed)
@@ -699,3 +701,79 @@ async def test_live_does_not_buy_with_short_window(database: Database, market: t
     await worker.candle_close_job(symbol, close)()
 
     assert [allow_buy for *_, allow_buy in live.calls] == [False]
+
+
+# ---------------------------------------------------------------------------
+# 스테이지별 스토캐스틱 기준
+# ---------------------------------------------------------------------------
+
+STAGE_OVER_SOLD = StageFilterSettings(
+    ema_short=5, ema_mid=8, ema_long=13, block_stages=frozenset({4}), stochastic_over_sold=((4, 20.0),)
+)
+
+
+def _trend(count: int, step: int) -> list[Candle]:
+    """종가가 꾸준히 step씩 움직이는 캔들 (step < 0이면 스테이지 4, > 0이면 스테이지 1)."""
+    return [
+        Candle(market="KRW-T", start=CLOSE - THIRTY * (count - i), open=c, high=c + 1, low=c - 1, close=c)
+        for i, c in enumerate(Decimal(1000 + step * i) for i in range(count))
+    ]
+
+
+def test_signal_settings_follow_stage_of_last_candle() -> None:
+    base = SignalSettings()
+
+    # 내림세(스테이지 4)에서는 스토캐스틱 과매도 기준을 20으로 바꾸고, 나머지 기준은 그대로 둔다
+    falling = signal_settings_at(_trend(30, -5), base, STAGE_OVER_SOLD)
+    assert falling == replace(base, stochastic=Threshold(over_sold=20.0, over_bought=base.stochastic.over_bought))
+    # 정하지 않은 스테이지와 필터가 없을 때는 그대로
+    assert signal_settings_at(_trend(30, 5), base, STAGE_OVER_SOLD) is base
+    assert signal_settings_at(_trend(30, -5), base, None) is base
+    assert signal_settings_at(_trend(30, -5), base, _stage_filter(4)) is base
+
+
+def test_replay_judges_with_stage_over_sold() -> None:
+    candles = _candles("KRW-T", 200, CLOSE)
+    # 모든 스테이지의 과매도 기준을 74로 두면, 과매도 기준 74로 판정한 것과 같아야 한다
+    everywhere = replace(STAGE_OVER_SOLD, stochastic_over_sold=tuple((stage, 74.0) for stage in range(7)))
+    settings = SignalSettings()
+    loose = replace(settings, stochastic=Threshold(over_sold=74.0, over_bought=settings.stochastic.over_bought))
+
+    def run(signal_settings: SignalSettings, stage_filter: StageFilterSettings | None) -> ReplayResult:
+        return replay(
+            market_id=1,
+            candles=candles,
+            previous={},
+            timeframe=Timeframe.MINUTE_30,
+            indicator_settings=IndicatorSettings(),
+            signal_settings=signal_settings,
+            stage_filter=stage_filter,
+        )
+
+    assert run(settings, everywhere) == run(loose, None)
+    # 기준이 실제로 결과를 바꾸는 데이터인지도 확인한다
+    assert run(loose, None) != run(settings, None)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("matches", [True, False])
+async def test_job_passes_stage_entry_max(
+    database: Database, market: tuple[str, int], mocker: MockerFixture, matches: bool
+) -> None:
+    symbol, market_id = market
+    candles = _candles(symbol, 200, CLOSE)
+    stage = ema_stage([candle.close for candle in candles], 5, 8, 13)
+    assert stage is not None
+    apply = mocker.patch("src.trading.market_worker.apply_paper_decision", new_callable=mocker.AsyncMock)
+    apply.return_value = None
+    # 마지막 캔들의 스테이지에 상한을 정했으면 그 값을, 아니면 설정의 50을 넘긴다
+    table = ((stage if matches else (stage + 1) % 7, 70.0),)
+    stage_filter = StageFilterSettings(
+        ema_short=5, ema_mid=8, ema_long=13, block_stages=frozenset({(stage + 2) % 7}), stochastic_entry_max=table
+    )
+
+    await _worker(FakeUpbit(candles), database, {symbol: market_id}, stage_filter=stage_filter).candle_close_job(
+        symbol, CLOSE
+    )()
+
+    assert apply.await_args.kwargs["stochastic_entry_max"] == (70.0 if matches else 50.0)
