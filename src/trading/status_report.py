@@ -171,7 +171,7 @@ class StatusReporter:
             signals = []
             for market, market_id in self._market_ids.items():
                 states = await IndicatorInfoRepository().list_by_market(conn, market_id)
-                count = sum(entry_conditions(states, self._stochastic_entry_max))
+                count = sum(entry_conditions(states, self._entry_max(market)))
                 signals.append(f"{market} {count}/9{self._stage_text(market)}")
         return [
             "보유" if holdings else "보유 없음",
@@ -184,6 +184,13 @@ class StatusReporter:
             f"매수 신호 (9개 조건 중{self._stage_legend()})",
             f"  {' · '.join(signals)}",
         ]
+
+    def _entry_max(self, market: str) -> float:
+        """신규 매수 %K·%D 상한. 스테이지별 상한이 있으면 그 마켓의 마지막 스테이지에 맞춘다 (봇의 판단과 같게)."""
+        if self._stage_filter is None:
+            return self._stochastic_entry_max
+        stage = None if self._stages is None else self._stages(market)
+        return self._stage_filter.stochastic_entry_max_at(stage, self._stochastic_entry_max)
 
     def _stage_legend(self) -> str:
         f = self._stage_filter

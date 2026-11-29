@@ -2,6 +2,7 @@ import asyncio
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -382,3 +383,27 @@ async def test_report_shows_unknown_stage_before_first_candle(database: Database
     lines = (await reporter.build(AT, SINCE, "05:00")).split("\n")
 
     assert lines[-1] == f"  {first} 0/9 [S?] · {second} 0/9 [S?]"
+
+
+@pytest.mark.integration
+async def test_report_counts_entry_conditions_with_stage_entry_max(database: Database, markets: dict[str, int]) -> None:
+    # %K 60, %D 55: 기본 상한 50이면 두 조건이 거짓, 스테이지 6의 상한 70이면 참이다 (봇의 판단과 같게 센다)
+    (raised, _), (default, _) = markets.items()
+    async with database.transaction() as conn:
+        for market_id in markets.values():
+            await IndicatorInfoRepository().save(
+                conn,
+                IndicatorInfo(
+                    market_id=market_id,
+                    indicator_type=IndicatorType.STOCHASTIC,
+                    value=60.0,
+                    signal=55.0,
+                    candle_time=SINCE,
+                ),
+            )
+    stage_filter = replace(STAGE_FILTER, stochastic_entry_max=((6, 70.0),))
+    reporter = _reporter(database, markets, stage_filter=stage_filter, stages={raised: 6, default: 5})
+
+    lines = (await reporter.build(AT, SINCE, "05:00")).split("\n")
+
+    assert lines[-1] == f"  {raised} 2/9 [S6] · {default} 0/9 [S5]"

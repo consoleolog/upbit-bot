@@ -157,7 +157,13 @@ class Env:
             await conn.execute("UPDATE position SET buy_count = $2 WHERE market_id = $1", self.market_id, buys)
 
     async def candle(
-        self, close: str, *, allow_buy: bool = True, start: datetime = T0, entry_allowed: bool = True
+        self,
+        close: str,
+        *,
+        allow_buy: bool = True,
+        start: datetime = T0,
+        entry_allowed: bool = True,
+        stochastic_entry_max: float | None = None,
     ) -> None:
         await self.trader.on_candle(
             self.market,
@@ -166,6 +172,7 @@ class Env:
             states=_entry_states(self.market_id, start),
             allow_buy=allow_buy,
             entry_allowed=entry_allowed,
+            stochastic_entry_max=stochastic_entry_max,
         )
 
     async def tick(self, price: str, seconds: int = 1) -> None:
@@ -361,6 +368,14 @@ async def test_no_new_buy_when_stage_filter_blocks(env: Env) -> None:
 
     assert env.executor.buys == []
     assert env.accounts.calls == 0
+
+
+@pytest.mark.parametrize(("entry_max", "bought"), [(None, True), (70.0, True), (10.0, False)])
+async def test_stage_entry_max_replaces_default(env: Env, entry_max: float | None, bought: bool) -> None:
+    # 매수 신호 상태의 %K·%D는 20이다. 스테이지별 상한을 받으면 그 값으로 판단한다 (없으면 설정의 50)
+    await env.candle("100000000", stochastic_entry_max=entry_max)
+
+    assert bool(env.executor.buys) is bought
 
 
 async def test_stage_filter_does_not_block_add_buy(env: Env) -> None:
