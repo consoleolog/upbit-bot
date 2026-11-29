@@ -114,12 +114,18 @@ class StageFilterSettings:
 
     추가 매수와 매도에는 적용하지 않는다. 막힌 매수 신호는 신호 상태를 비우지 않으므로,
     스테이지가 바뀐 뒤 조건이 계속 맞으면 그때 매수한다.
+
+    stochastic_over_sold: 스테이지별 스토캐스틱 과매도 기준. 판정하는 캔들의 스테이지에 있으면 threshold 대신 쓴다.
+    stochastic_entry_max: 스테이지별 신규 매수 %K·%D 상한. 매수를 판단하는 캔들의 스테이지에 있으면 대신 쓴다.
+    둘 다 (스테이지, 값) 쌍이고, 없는 스테이지는 원래 기준을 쓴다.
     """
 
     ema_short: int
     ema_mid: int
     ema_long: int
     block_stages: frozenset[int]
+    stochastic_over_sold: tuple[tuple[int, float], ...] = ()
+    stochastic_entry_max: tuple[tuple[int, float], ...] = ()
 
     def __post_init__(self) -> None:
         periods = (self.ema_short, self.ema_mid, self.ema_long)
@@ -131,10 +137,27 @@ class StageFilterSettings:
             raise ValueError(
                 f"stage_filter.block_stages must be a non-empty subset of 0..6: {sorted(self.block_stages)}"
             )
+        for name, table in (
+            ("stochastic_over_sold", self.stochastic_over_sold),
+            ("stochastic_entry_max", self.stochastic_entry_max),
+        ):
+            stages = [stage for stage, _ in table]
+            if len(set(stages)) != len(stages) or not set(stages) <= EMA_STAGES:
+                raise ValueError(f"stage_filter.{name} stages must be distinct values in 0..6: {stages}")
+            if any(not 0 <= value <= 100 for _, value in table):
+                raise ValueError(f"stage_filter.{name} values must be between 0 and 100: {table}")
 
     def allows(self, stage: int | None) -> bool:
         """그 스테이지에서 신규 매수를 해도 되는지. 계산할 수 없으면(None) 막지 않는다 (짧은 구간은 매수 자체를 하지 않는다)."""
         return stage is None or stage not in self.block_stages
+
+    def stochastic_over_sold_at(self, stage: int | None, default: float) -> float:
+        """그 스테이지의 스토캐스틱 과매도 기준. 정하지 않았거나 계산할 수 없으면(None) default."""
+        return dict(self.stochastic_over_sold).get(stage, default) if stage is not None else default
+
+    def stochastic_entry_max_at(self, stage: int | None, default: float) -> float:
+        """그 스테이지의 신규 매수 %K·%D 상한. 정하지 않았거나 계산할 수 없으면(None) default."""
+        return dict(self.stochastic_entry_max).get(stage, default) if stage is not None else default
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -184,7 +207,7 @@ def load_config(path: Path) -> TradingConfig:
     exit_ = _object(root.get("exit", {}), "exit", {"take_profit_rate", "stop_loss_rate", "min_profit_rate"})
     # 기간·기준의 범위와 순서는 각 설정 클래스가 만들 때 검증한다
     try:
-        return TradingConfig(
+        config = TradingConfig(
             timeframe=_parse_timeframe(root.get("timeframe")),
             markets=_parse_markets(root.get("markets")),
             indicator=_parse_indicator(indicator),
@@ -203,6 +226,15 @@ def load_config(path: Path) -> TradingConfig:
     except ValueError as error:
         # 설정 클래스의 검증 오류(ValueError)도 설정 오류로 알린다
         raise ConfigError(str(error)) from error
+    stage_filter = config.stage_filter
+    if stage_filter is not None:
+        over_bought = config.signal.stochastic.over_bought
+        if any(value >= over_bought for _, value in stage_filter.stochastic_over_sold):
+            # 과매도 기준이 과매수 기준 이상이면 한 값이 과매도와 과매수에 동시에 걸린다
+            raise ConfigError(
+                f"stage_filter.stochastic_over_sold must be below threshold.stochastic.over_bought ({over_bought})"
+            )
+    return config
 
 
 def _parse_live(value: object) -> bool:
@@ -331,7 +363,7 @@ def _parse_order(section: Mapping[str, object]) -> OrderSettings:
 
 
 def _parse_stage_filter(value: object) -> StageFilterSettings:
-    section = _object(value, "stage_filter", {"ema", "block_stages"})
+    section = _object(value, "stage_filter", {"ema", "block_stages", "stochastic_over_sold", "stochastic_entry_max"})
     if "ema" not in section or "block_stages" not in section:
         raise ConfigError("stage_filter must have ema and block_stages")
     ema = _object(section["ema"], "stage_filter.ema", {"short", "mid", "long"})
@@ -345,7 +377,22 @@ def _parse_stage_filter(value: object) -> StageFilterSettings:
         ema_mid=_integer(ema, "mid", "stage_filter.ema.mid", 0),
         ema_long=_integer(ema, "long", "stage_filter.ema.long", 0),
         block_stages=frozenset(stages),
+        stochastic_over_sold=_stage_table(section, "stochastic_over_sold"),
+        stochastic_entry_max=_stage_table(section, "stochastic_entry_max"),
     )
+
+
+def _stage_table(section: Mapping[str, object], key: str) -> tuple[tuple[int, float], ...]:
+    """{"4": 20} 형식(JSON 객체의 키는 문자열)을 ((4, 20.0),)으로 바꾼다. 범위는 StageFilterSettings가 검증한다."""
+    value = section.get(key, {})
+    if not isinstance(value, dict):
+        raise ConfigError(f'stage_filter.{key} must be a JSON object like {{"4": 20}}')
+    table = []
+    for stage, number in value.items():
+        if not (isinstance(stage, str) and stage.isdigit()):
+            raise ConfigError(f"stage_filter.{key} keys must be stage numbers: {stage!r}")
+        table.append((int(stage), _number(number, f"stage_filter.{key}.{stage}")))
+    return tuple(sorted(table))
 
 
 def _parse_exit(section: Mapping[str, object]) -> ExitSettings:

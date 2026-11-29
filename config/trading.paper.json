@@ -29,6 +29,8 @@
   },
   "stage_filter": {
     "ema": { "short": 5, "mid": 8, "long": 13 },
-    "block_stages": [4]
+    "block_stages": [4],
+    "stochastic_over_sold": { "4": 20 },
+    "stochastic_entry_max": { "1": 70, "2": 70, "6": 70 }
   }
 }

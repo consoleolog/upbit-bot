@@ -72,10 +72,12 @@ class LiveTrader:
         states: Mapping[IndicatorType, IndicatorInfo],
         allow_buy: bool,
         entry_allowed: bool = True,
+        stochastic_entry_max: float | None = None,
     ) -> None:
         """방금 마감된 candle에서 매매를 판단해 주문한다. allow_buy가 False면 매수하지 않는다 (매매 로직 3.0).
 
         entry_allowed가 False면(스테이지 필터) 신규 매수만 하지 않는다. 추가 매수와 매도는 그대로 판단한다.
+        stochastic_entry_max를 주면(스테이지별 상한) 이번 판단의 신규 매수 %K·%D 상한으로 쓴다.
         """
         if await self._blocked(market, market_id):
             return
@@ -90,7 +92,7 @@ class LiveTrader:
             candle_time=candle.start,
             close=candle.close,
             exit_settings=self._exit_settings if position is None else _held_exit_settings(position),
-            stochastic_entry_max=self._stochastic_entry_max,
+            stochastic_entry_max=self._stochastic_entry_max if stochastic_entry_max is None else stochastic_entry_max,
             sell_fee_rate=self._chances[market].ask_fee,
             can_add=position is not None and self._order.adds_left(position.buy_count),
             add_buy_trigger=self._order.add_buy_trigger,

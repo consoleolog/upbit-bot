@@ -108,6 +108,11 @@ class MarketWorker:
             stage = ema_stage([candle.close for candle in candles], f.ema_short, f.ema_mid, f.ema_long)
             self._stages[market] = stage
         entry_allowed = self._stage_filter is None or self._stage_filter.allows(stage)
+        entry_max = (
+            self._stochastic_entry_max
+            if self._stage_filter is None
+            else self._stage_filter.stochastic_entry_max_at(stage, self._stochastic_entry_max)
+        )
         async with self._database.transaction() as conn:
             previous = await self._indicator_infos.list_by_market(conn, market_id)
             result = replay(
@@ -117,6 +122,7 @@ class MarketWorker:
                 timeframe=self._timeframe,
                 indicator_settings=self._indicator_settings,
                 signal_settings=self._signal_settings,
+                stage_filter=self._stage_filter,
             )
             saved = [info for info in result.infos if await self._indicator_infos.save(conn, info) is not None]
             # 새로 처리한 최신 캔들에서만 한 번 판단한다 (매매 로직 3.0). 이미 처리한 마감이면 저장한 것이 없다
@@ -128,7 +134,7 @@ class MarketWorker:
                     candle=candles[-1],
                     states={info.indicator_type: info for info in result.infos},
                     exit_settings=self._exit_settings,
-                    stochastic_entry_max=self._stochastic_entry_max,
+                    stochastic_entry_max=entry_max,
                     allow_buy=len(candles) >= MIN_CANDLES_FOR_SIGNAL,
                     order_settings=self._order_settings,
                     entry_allowed=entry_allowed,
@@ -142,6 +148,7 @@ class MarketWorker:
                 states={info.indicator_type: info for info in result.infos},
                 allow_buy=len(candles) >= MIN_CANDLES_FOR_SIGNAL,
                 entry_allowed=entry_allowed,
+                stochastic_entry_max=entry_max,
             )
         # 커밋된 뒤에 기록한다
         if result.reset:
@@ -192,12 +199,14 @@ def replay(
     timeframe: Timeframe,
     indicator_settings: IndicatorSettings,
     signal_settings: SignalSettings,
+    stage_filter: StageFilterSettings | None = None,
 ) -> ReplayResult:
     """마지막으로 처리한 캔들 이후의 마감 캔들을 오래된 것부터 하나씩 판정한다 (매매 로직 3.0).
 
     처음 처리하면 최근 MAX_MISSED_CANDLES개를 놓친 것으로 보고 판정해, 그동안 실제로 발생한 신호로 상태를 채운다.
     놓친 캔들이 MAX_MISSED_CANDLES를 넘으면 신호 상태를 비우고 마지막 캔들만 판정한다.
     각 캔들의 지표는 받은 캔들 중 그 캔들까지의 구간으로 계산한다. 이미 모두 처리했으면 infos는 비어 있다.
+    stage_filter에 스테이지별 스토캐스틱 과매도 기준이 있으면, 판정하는 캔들의 스테이지에 맞는 기준을 쓴다.
     """
     last_done = max((info.candle_time for info in previous.values()), default=None)
     latest = candles[-1].start
@@ -221,10 +230,24 @@ def replay(
             candle_time=window[-1].start,
             indicators=calculate(window, indicator_settings),
             previous=states,
-            settings=signal_settings,
+            settings=signal_settings_at(window, signal_settings, stage_filter),
             judge=len(window) >= MIN_CANDLES_FOR_SIGNAL,
         )
     return ReplayResult(infos=tuple(states.values()), judged=len(targets), reset=reset)
+
+
+def signal_settings_at(
+    window: Sequence[Candle], settings: SignalSettings, stage_filter: StageFilterSettings | None
+) -> SignalSettings:
+    """window 마지막 캔들의 스테이지에 맞춘 신호 기준. 스테이지별 스토캐스틱 과매도 기준이 없으면 그대로 돌려준다."""
+    if stage_filter is None or not stage_filter.stochastic_over_sold:
+        return settings
+    f = stage_filter
+    stage = ema_stage([candle.close for candle in window], f.ema_short, f.ema_mid, f.ema_long)
+    over_sold = f.stochastic_over_sold_at(stage, settings.stochastic.over_sold)
+    if over_sold == settings.stochastic.over_sold:
+        return settings
+    return replace(settings, stochastic=Threshold(over_sold=over_sold, over_bought=settings.stochastic.over_bought))
 
 
 def judge_candle(

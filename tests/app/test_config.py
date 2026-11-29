@@ -303,10 +303,12 @@ def test_paper_config_is_paper_with_more_markets_previous_add_buy_and_15m() -> N
     assert paper.order.stop_loss_after_adds is True
 
 
-def test_paper_config_differs_from_live_only_in_markets_add_buy_and_timeframe() -> None:
+def test_paper_config_differs_from_live_only_in_markets_add_buy_timeframe_and_entry_max() -> None:
     paper, live = load_config(PAPER_CONFIG), load_config(REPO_CONFIG)
+    assert paper.stage_filter is not None and live.stage_filter is not None
 
-    # 마켓, 추가 매수 기준, 캔들 주기만 다르다. 그 밖의 매매 기준은 실거래와 같아야 비교 시험이 된다
+    # 마켓, 추가 매수 기준, 캔들 주기, 스테이지별 신규 매수 %K·%D 상한만 다르다.
+    # 그 밖의 매매 기준은 실거래와 같아야 비교 시험이 된다
     assert (
         replace(
             paper,
@@ -314,6 +316,7 @@ def test_paper_config_differs_from_live_only_in_markets_add_buy_and_timeframe() 
             live=live.live,
             timeframe=live.timeframe,
             order=replace(paper.order, add_buy_base=live.order.add_buy_base),
+            stage_filter=replace(paper.stage_filter, stochastic_entry_max=live.stage_filter.stochastic_entry_max),
         )
         == live
     )
@@ -441,10 +444,65 @@ def test_stage_filter_blocks_only_listed_stages(stage: int | None, allowed: bool
     assert settings.allows(stage) is allowed
 
 
-@pytest.mark.parametrize("path", [REPO_CONFIG, PAPER_CONFIG], ids=["live", "paper"])
-def test_repository_configs_wait_for_rebound_before_entry(path: Path) -> None:
+def test_live_config_stage_filter() -> None:
     # 매수 지표와 같은 EMA 5/8/13이 장 > 중 > 단(스테이지 4)이면 신규 매수하지 않는다
     # (막힌 신호는 남으므로 단기 EMA가 중기 위로 올라서는 반등을 확인한 뒤 산다)
-    assert load_config(path).stage_filter == StageFilterSettings(
-        ema_short=5, ema_mid=8, ema_long=13, block_stages=frozenset({4})
+    # 스테이지 4에서는 스토캐스틱이 20 이하로 더 깊이 빠져야 과매도로 본다
+    assert load_config(REPO_CONFIG).stage_filter == StageFilterSettings(
+        ema_short=5, ema_mid=8, ema_long=13, block_stages=frozenset({4}), stochastic_over_sold=((4, 20.0),)
     )
+
+
+def test_paper_config_stage_filter() -> None:
+    # 실거래 기준에 더해, 상승 쪽 스테이지(1·2·6)에서는 신규 매수 %K·%D 상한을 70으로 높인다
+    assert load_config(PAPER_CONFIG).stage_filter == StageFilterSettings(
+        ema_short=5,
+        ema_mid=8,
+        ema_long=13,
+        block_stages=frozenset({4}),
+        stochastic_over_sold=((4, 20.0),),
+        stochastic_entry_max=((1, 70.0), (2, 70.0), (6, 70.0)),
+    )
+
+
+def test_stage_tables_are_read(tmp_path: Path) -> None:
+    value = STAGE_FILTER | {"stochastic_over_sold": {"4": 20, "3": 22.5}, "stochastic_entry_max": {"6": 70}}
+    stage_filter = load_config(_write(tmp_path, _with(("stage_filter",), value))).stage_filter
+
+    assert stage_filter is not None
+    assert stage_filter.stochastic_over_sold == ((3, 22.5), (4, 20.0))
+    assert stage_filter.stochastic_entry_max == ((6, 70.0),)
+
+
+@pytest.mark.parametrize(
+    ("table", "message"),
+    [
+        ({"stochastic_over_sold": [20]}, "must be a JSON object"),
+        ({"stochastic_over_sold": {"four": 20}}, "keys must be stage numbers"),
+        ({"stochastic_over_sold": {"-1": 20}}, "keys must be stage numbers"),
+        ({"stochastic_over_sold": {"7": 20}}, "distinct values in 0..6"),
+        ({"stochastic_over_sold": {"4": "20"}}, "finite number"),
+        ({"stochastic_over_sold": {"4": True}}, "finite number"),
+        ({"stochastic_entry_max": {"6": 101}}, "between 0 and 100"),
+        ({"stochastic_entry_max": {"6": -1}}, "between 0 and 100"),
+        # 과매도 기준이 과매수 기준(FULL의 스토캐스틱 과매수) 이상이면 한 값이 둘 다에 걸린다
+        ({"stochastic_over_sold": {"4": 100}}, "below threshold.stochastic.over_bought"),
+    ],
+)
+def test_invalid_stage_tables_rejected(tmp_path: Path, table: dict[str, object], message: str) -> None:
+    with pytest.raises(ConfigError, match=message):
+        load_config(_write(tmp_path, _with(("stage_filter",), STAGE_FILTER | table)))
+
+
+def test_stage_values_fall_back_to_default() -> None:
+    settings = StageFilterSettings(
+        ema_short=5,
+        ema_mid=8,
+        ema_long=13,
+        block_stages=frozenset({4}),
+        stochastic_over_sold=((4, 20.0),),
+        stochastic_entry_max=((6, 70.0),),
+    )
+
+    assert [settings.stochastic_over_sold_at(stage, 25.0) for stage in (4, 5, None)] == [20.0, 25.0, 25.0]
+    assert [settings.stochastic_entry_max_at(stage, 50.0) for stage in (6, 1, None)] == [70.0, 50.0, 50.0]
