@@ -161,6 +161,28 @@ class StageFilterSettings:
 
 
 @dataclass(frozen=True, kw_only=True)
+class VolatilityFilterSettings:
+    """신규 매수 변동성 필터. 마감된 캔들의 ATR(atr_period) / 종가 * 100이 min_atr_rate(%)보다 작으면 신규 매수하지 않는다.
+
+    가격이 거의 움직이지 않는 구간에서는 반등해도 수수료와 손절을 넘기 어렵다. 추가 매수와 매도에는 적용하지 않고,
+    막힌 매수 신호는 신호 상태를 비우지 않는다.
+    """
+
+    atr_period: int
+    min_atr_rate: float
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.atr_period, int) or isinstance(self.atr_period, bool) or self.atr_period < 1:
+            raise ValueError(f"volatility_filter.atr_period must be a positive integer: {self.atr_period!r}")
+        if not 0 < self.min_atr_rate < 100:
+            raise ValueError(f"volatility_filter.min_atr_rate must be between 0 and 100: {self.min_atr_rate}")
+
+    def allows(self, atr_rate: float | None) -> bool:
+        """그 ATR 비율(%)에서 신규 매수를 해도 되는지. 계산할 수 없으면(None) 막지 않는다 (짧은 구간은 매수 자체를 하지 않는다)."""
+        return atr_rate is None or atr_rate >= self.min_atr_rate
+
+
+@dataclass(frozen=True, kw_only=True)
 class TradingConfig:
     """매매 설정 (매매 로직 2). 항목을 빼면 매매 로직 2.1의 기본값을 쓴다."""
 
@@ -174,6 +196,8 @@ class TradingConfig:
     exit: ExitSettings = field(default_factory=ExitSettings)
     # 없으면 스테이지와 상관없이 신규 매수한다
     stage_filter: StageFilterSettings | None = None
+    # 없으면 변동성과 상관없이 신규 매수한다
+    volatility_filter: VolatilityFilterSettings | None = None
     # True면 업비트에 실제 주문을 낸다. 기본은 모의 실행이다. 모의 실행과 실거래는 신호 상태를 함께 쓰므로 둘 중 하나만 한다
     live: bool = False
 
@@ -187,7 +211,19 @@ def load_config(path: Path) -> TradingConfig:
     except json.JSONDecodeError as error:
         raise ConfigError(f"config file is not valid JSON: {path}") from error
     root = _object(
-        raw, "config", {"timeframe", "markets", "indicator", "threshold", "order", "exit", "stage_filter", "live"}
+        raw,
+        "config",
+        {
+            "timeframe",
+            "markets",
+            "indicator",
+            "threshold",
+            "order",
+            "exit",
+            "stage_filter",
+            "volatility_filter",
+            "live",
+        },
     )
     indicator = _object(root.get("indicator", {}), "indicator", {"ema", "macd_signal", "rsi", "stochastic"})
     threshold = _object(root.get("threshold", {}), "threshold", {"rsi", "stochastic", "stochastic_entry_max"})
@@ -219,6 +255,9 @@ def load_config(path: Path) -> TradingConfig:
             order=_parse_order(order),
             exit=_parse_exit(exit_),
             stage_filter=_parse_stage_filter(root["stage_filter"]) if "stage_filter" in root else None,
+            volatility_filter=(
+                _parse_volatility_filter(root["volatility_filter"]) if "volatility_filter" in root else None
+            ),
             live=_parse_live(root.get("live", False)),
         )
     except ConfigError:
@@ -379,6 +418,16 @@ def _parse_stage_filter(value: object) -> StageFilterSettings:
         block_stages=frozenset(stages),
         stochastic_over_sold=_stage_table(section, "stochastic_over_sold"),
         stochastic_entry_max=_stage_table(section, "stochastic_entry_max"),
+    )
+
+
+def _parse_volatility_filter(value: object) -> VolatilityFilterSettings:
+    section = _object(value, "volatility_filter", {"atr_period", "min_atr_rate"})
+    if "min_atr_rate" not in section:
+        raise ConfigError("volatility_filter must have min_atr_rate")
+    return VolatilityFilterSettings(
+        atr_period=_integer(section, "atr_period", "volatility_filter.atr_period", 14),
+        min_atr_rate=_number(section["min_atr_rate"], "volatility_filter.min_atr_rate"),
     )
 
 

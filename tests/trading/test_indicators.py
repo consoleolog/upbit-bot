@@ -5,7 +5,7 @@ from itertools import pairwise
 import pytest
 
 from src.exchange.candle import Candle
-from src.trading.indicators import IndicatorSettings, Line, calculate, ema_stage, macd, rsi, stochastic_slow
+from src.trading.indicators import IndicatorSettings, Line, atr_rate, calculate, ema_stage, macd, rsi, stochastic_slow
 
 
 def _ema(values: list[float | None], period: int) -> list[float | None]:
@@ -319,3 +319,50 @@ def test_ema_stage_needs_long_period_candles() -> None:
 def test_ema_stage_rejects_invalid_periods(short: int, mid: int, long: int) -> None:
     with pytest.raises(ValueError, match="short < mid < long"):
         ema_stage(_decimals([10] * 10), short, mid, long)
+
+
+# ---------------------------------------------------------------------------
+# ATR 비율
+# ---------------------------------------------------------------------------
+
+
+def _bars(rows: list[tuple[float, float, float]]) -> list[Candle]:
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    return [
+        Candle(
+            market="KRW-T",
+            start=start + timedelta(minutes=30 * i),
+            open=Decimal(str(c)),
+            high=Decimal(str(h)),
+            low=Decimal(str(lo)),
+            close=Decimal(str(c)),
+        )
+        for i, (h, lo, c) in enumerate(rows)
+    ]
+
+
+def _reference_atr(rows: list[tuple[float, float, float]], period: int) -> float:
+    """Wilder ATR: 첫 값은 처음 period개 TR의 평균(첫 캔들 TR은 쓰지 않음), 그 뒤는 (이전 * (n-1) + TR) / n."""
+    trs = [max(h - lo, abs(h - rows[i - 1][2]), abs(lo - rows[i - 1][2])) for i, (h, lo, _) in enumerate(rows) if i > 0]
+    value = sum(trs[:period]) / period
+    for tr in trs[period:]:
+        value = (value * (period - 1) + tr) / period
+    return value
+
+
+def test_atr_rate_matches_wilder_reference() -> None:
+    rows = [(101 + (i % 3), 99 - (i % 2), 100 + (i % 5) * 0.5) for i in range(30)]
+
+    expected = _reference_atr(rows, 14) / rows[-1][2] * 100
+    assert atr_rate(_bars(rows), 14) == pytest.approx(expected, rel=1e-9)
+
+
+def test_atr_rate_needs_more_candles_than_period() -> None:
+    rows = [(101.0, 99.0, 100.0)] * 14
+    assert atr_rate(_bars(rows), 14) is None
+    assert atr_rate(_bars([*rows, (101.0, 99.0, 100.0)]), 14) == pytest.approx(2.0)
+
+
+def test_atr_rate_rejects_invalid_period() -> None:
+    with pytest.raises(ValueError, match="at least 1"):
+        atr_rate(_bars([(101.0, 99.0, 100.0)] * 5), 0)
