@@ -551,3 +551,9 @@ def test_invalid_volatility_filter_rejected(tmp_path: Path, value: object, messa
 @pytest.mark.parametrize(("rate", "allowed"), [(None, True), (0.49, False), (0.5, True), (1.2, True)])
 def test_volatility_filter_blocks_quiet_market(rate: float | None, allowed: bool) -> None:
     assert VolatilityFilterSettings(atr_period=14, min_atr_rate=0.5).allows(rate) is allowed
+
+
+@pytest.mark.parametrize("path", [REPO_CONFIG, PAPER_CONFIG], ids=["live", "paper"])
+def test_repository_configs_block_entry_in_quiet_market(path: Path) -> None:
+    # ATR(14) / 종가가 0.5% 미만인 조용한 시장에서는 신규 매수하지 않는다
+    assert load_config(path).volatility_filter == VolatilityFilterSettings(atr_period=14, min_atr_rate=0.5)
