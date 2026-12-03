@@ -16,6 +16,7 @@ from src.app.config import (
     StopLossBy,
     Timeframe,
     TradingConfig,
+    VolatilityFilterSettings,
     load_config,
 )
 from src.trading.indicators import IndicatorSettings
@@ -506,3 +507,53 @@ def test_stage_values_fall_back_to_default() -> None:
 
     assert [settings.stochastic_over_sold_at(stage, 25.0) for stage in (4, 5, None)] == [20.0, 25.0, 25.0]
     assert [settings.stochastic_entry_max_at(stage, 50.0) for stage in (6, 1, None)] == [70.0, 50.0, 50.0]
+
+
+# ---------------------------------------------------------------------------
+# 신규 매수 변동성(ATR) 필터
+# ---------------------------------------------------------------------------
+
+
+def test_volatility_filter_off_by_default(tmp_path: Path) -> None:
+    assert load_config(_write(tmp_path, FULL)).volatility_filter is None
+
+
+def test_volatility_filter_is_read(tmp_path: Path) -> None:
+    config = load_config(_write(tmp_path, _with(("volatility_filter",), {"atr_period": 10, "min_atr_rate": 0.5})))
+
+    assert config.volatility_filter == VolatilityFilterSettings(atr_period=10, min_atr_rate=0.5)
+
+
+def test_volatility_filter_atr_period_defaults_to_14(tmp_path: Path) -> None:
+    config = load_config(_write(tmp_path, _with(("volatility_filter",), {"min_atr_rate": 0.5})))
+
+    assert config.volatility_filter == VolatilityFilterSettings(atr_period=14, min_atr_rate=0.5)
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ([], "volatility_filter must be a JSON object"),
+        ({}, "must have min_atr_rate"),
+        ({"min_atr_rate": 0.5, "period": 14}, "unknown keys in volatility_filter"),
+        ({"min_atr_rate": "0.5"}, "finite number"),
+        ({"min_atr_rate": 0}, "between 0 and 100"),
+        ({"min_atr_rate": 100}, "between 0 and 100"),
+        ({"min_atr_rate": 0.5, "atr_period": 0}, "positive integer"),
+        ({"min_atr_rate": 0.5, "atr_period": 14.0}, "integer"),
+    ],
+)
+def test_invalid_volatility_filter_rejected(tmp_path: Path, value: object, message: str) -> None:
+    with pytest.raises(ConfigError, match=message):
+        load_config(_write(tmp_path, _with(("volatility_filter",), value)))
+
+
+@pytest.mark.parametrize(("rate", "allowed"), [(None, True), (0.49, False), (0.5, True), (1.2, True)])
+def test_volatility_filter_blocks_quiet_market(rate: float | None, allowed: bool) -> None:
+    assert VolatilityFilterSettings(atr_period=14, min_atr_rate=0.5).allows(rate) is allowed
+
+
+@pytest.mark.parametrize("path", [REPO_CONFIG, PAPER_CONFIG], ids=["live", "paper"])
+def test_repository_configs_block_entry_in_quiet_market(path: Path) -> None:
+    # ATR(14) / 종가가 0.5% 미만인 조용한 시장에서는 신규 매수하지 않는다
+    assert load_config(path).volatility_filter == VolatilityFilterSettings(atr_period=14, min_atr_rate=0.5)

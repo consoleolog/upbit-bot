@@ -31,5 +31,9 @@
     "ema": { "short": 5, "mid": 8, "long": 13 },
     "block_stages": [4],
     "stochastic_over_sold": { "4": 20 }
+  },
+  "volatility_filter": {
+    "atr_period": 14,
+    "min_atr_rate": 0.5
   }
 }

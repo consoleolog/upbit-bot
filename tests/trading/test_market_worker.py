@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 from pytest_mock import MockerFixture
 
-from src.app.config import ExitSettings, OrderSettings, StageFilterSettings, Timeframe
+from src.app.config import ExitSettings, OrderSettings, StageFilterSettings, Timeframe, VolatilityFilterSettings
 from src.connections.database import Database
 from src.exchange.candle import Candle
 from src.exchange.upbit_client import UpbitConnectionError
@@ -16,7 +16,7 @@ from src.repositories.indicator_info import IndicatorInfoRepository
 from src.repositories.market import MarketRepository
 from src.repositories.models import IndicatorInfo, IndicatorType
 from src.trading.decision import Action, Decision, Reason
-from src.trading.indicators import Indicators, IndicatorSettings, Line, calculate, ema_stage
+from src.trading.indicators import Indicators, IndicatorSettings, Line, atr_rate, calculate, ema_stage
 from src.trading.market_worker import (
     MAX_MISSED_CANDLES,
     MIN_CANDLES_FOR_SIGNAL,
@@ -350,6 +350,7 @@ def _worker(
     market_ids: dict[str, int],
     sleeps: list[float] | None = None,
     stage_filter: StageFilterSettings | None = None,
+    volatility_filter: VolatilityFilterSettings | None = None,
 ) -> MarketWorker:
     async def sleep(seconds: float) -> None:
         if sleeps is not None:
@@ -367,6 +368,7 @@ def _worker(
         order_settings=OrderSettings(),
         market_ids=market_ids,
         stage_filter=stage_filter,
+        volatility_filter=volatility_filter,
     )
 
 
@@ -587,7 +589,7 @@ async def test_job_passes_stage_filter_result(
     assert apply.await_args.kwargs["entry_allowed"] is (not blocked)
     # 상태 알림에서 쓰도록 마지막 스테이지를 기억한다
     assert worker.latest_stage(symbol) == stage
-    assert f"stage={stage}, entry_allowed={not blocked}" in caplog.text
+    assert f"stage={stage}, atr_rate=None, entry_allowed={not blocked}" in caplog.text
 
 
 @pytest.mark.integration
@@ -777,3 +779,30 @@ async def test_job_passes_stage_entry_max(
     )()
 
     assert apply.await_args.kwargs["stochastic_entry_max"] == (70.0 if matches else 50.0)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("quiet", [True, False])
+async def test_job_blocks_entry_in_quiet_market(
+    database: Database, market: tuple[str, int], mocker: MockerFixture, caplog: pytest.LogCaptureFixture, quiet: bool
+) -> None:
+    caplog.set_level("INFO")
+    symbol, market_id = market
+    candles = _candles(symbol, 200, CLOSE)
+    rate = atr_rate(candles, 14)
+    assert rate is not None
+    apply = mocker.patch("src.trading.market_worker.apply_paper_decision", new_callable=mocker.AsyncMock)
+    apply.return_value = None
+    # 기준을 ATR 비율보다 높게 잡으면 조용한 시장으로 보고 신규 매수를 막는다
+    threshold = rate + 0.01 if quiet else rate - 0.01
+    worker = _worker(
+        FakeUpbit(candles),
+        database,
+        {symbol: market_id},
+        volatility_filter=VolatilityFilterSettings(atr_period=14, min_atr_rate=threshold),
+    )
+
+    await worker.candle_close_job(symbol, CLOSE)()
+
+    assert apply.await_args.kwargs["entry_allowed"] is (not quiet)
+    assert f"atr_rate={rate:.3f}, entry_allowed={not quiet}" in caplog.text

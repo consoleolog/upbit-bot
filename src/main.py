@@ -97,6 +97,7 @@ async def run(
                 live=live,
                 order_settings=config.order,
                 stage_filter=config.stage_filter,
+                volatility_filter=config.volatility_filter,
             )
             scheduler = CandleScheduler(
                 timeframe=config.timeframe,
