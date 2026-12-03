@@ -6,13 +6,13 @@ from datetime import datetime
 from typing import Protocol
 
 from src.app.application import Job
-from src.app.config import ExitSettings, OrderSettings, StageFilterSettings, Timeframe
+from src.app.config import ExitSettings, OrderSettings, StageFilterSettings, Timeframe, VolatilityFilterSettings
 from src.connections.database import Database
 from src.exchange.candle import Candle
 from src.exchange.retry import retry_read
 from src.repositories.indicator_info import IndicatorInfoRepository
 from src.repositories.models import IndicatorInfo, IndicatorType
-from src.trading.indicators import Indicators, IndicatorSettings, Line, calculate, ema_stage
+from src.trading.indicators import Indicators, IndicatorSettings, Line, atr_rate, calculate, ema_stage
 from src.trading.live_trader import LiveTrader
 from src.trading.paper import apply_paper_decision
 from src.trading.signals import CrossState, SignalSettings, Threshold, cross, over
@@ -48,6 +48,7 @@ class MarketWorker:
         order_settings: OrderSettings,
         live: LiveTrader | None = None,
         stage_filter: StageFilterSettings | None = None,
+        volatility_filter: VolatilityFilterSettings | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._upbit = upbit
@@ -66,6 +67,8 @@ class MarketWorker:
         self._order_settings = order_settings
         # 있으면 마감된 캔들의 3중 EMA 스테이지가 막는 스테이지일 때 신규 매수하지 않는다
         self._stage_filter = stage_filter
+        # 있으면 마감된 캔들의 ATR 비율이 기준보다 작을 때 신규 매수하지 않는다
+        self._volatility_filter = volatility_filter
         # 마켓별 마지막으로 계산한 스테이지 (상태 알림용). 봇이 시작한 뒤 아직 계산하지 않았으면 없다
         self._stages: dict[str, int | None] = {}
         self._indicator_infos = IndicatorInfoRepository()
@@ -108,6 +111,10 @@ class MarketWorker:
             stage = ema_stage([candle.close for candle in candles], f.ema_short, f.ema_mid, f.ema_long)
             self._stages[market] = stage
         entry_allowed = self._stage_filter is None or self._stage_filter.allows(stage)
+        atr = None
+        if self._volatility_filter is not None:
+            atr = atr_rate(candles, self._volatility_filter.atr_period)
+            entry_allowed = entry_allowed and self._volatility_filter.allows(atr)
         entry_max = (
             self._stochastic_entry_max
             if self._stage_filter is None
@@ -155,7 +162,7 @@ class MarketWorker:
             logger.warning("missed more than %d candles; signal states reset (market=%s)", MAX_MISSED_CANDLES, market)
         logger.info(
             "candle close (market=%s, close=%s, candles=%d, last=%s, judged=%d, saved=%d, "
-            "stage=%s, entry_allowed=%s) %s",
+            "stage=%s, atr_rate=%s, entry_allowed=%s) %s",
             market,
             close.isoformat(),
             len(candles),
@@ -163,6 +170,7 @@ class MarketWorker:
             result.judged,
             len(saved),
             stage,
+            None if atr is None else f"{atr:.3f}",
             entry_allowed,
             " ".join(_describe(info) for info in saved),
         )

@@ -121,6 +121,21 @@ def ema_stage(closes: Sequence[Decimal], short: int, mid: int, long: int) -> int
     return 0
 
 
+def atr_rate(candles: Sequence[Candle], period: int) -> float | None:
+    """마지막 캔들의 ATR(period, Wilder 방식, TA-Lib) / 종가 * 100 (%). 캔들이 period개 이하라 계산할 수 없으면 None."""
+    if period < 1:
+        raise ValueError(f"period must be at least 1: {period}")
+    if len(candles) <= period:
+        return None
+    high = _floats([candle.high for candle in candles])
+    low = _floats([candle.low for candle in candles])
+    close = _floats([candle.close for candle in candles])
+    value = float(talib.ATR(high, low, close, period)[-1])
+    if np.isnan(value) or close[-1] <= 0:
+        return None
+    return float(value / close[-1] * 100)
+
+
 def rsi(closes: Sequence[Decimal], period: int, signal: int) -> Line:
     """Wilder 방식 RSI와 시그널 = RSI의 EMA(signal) (매매 로직 3.2).
 
