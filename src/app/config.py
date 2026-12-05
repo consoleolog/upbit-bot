@@ -183,6 +183,39 @@ class VolatilityFilterSettings:
 
 
 @dataclass(frozen=True, kw_only=True)
+class CandleConfirmSettings:
+    """캔들 마감 확인. 마감 직후에는 마지막 몇 초의 체결이 아직 반영되지 않은 캔들을 받을 수 있다.
+
+    마감 후 delay_seconds 기다렸다가 캔들을 받고, recheck_seconds 뒤에 다시 받아 방금 마감된 캔들이 같으면 그 캔들로 판단한다.
+    다르면 다시 받기를 max_rechecks번까지 하고, 그래도 바뀌면 마지막으로 받은 캔들로 판단한다.
+    """
+
+    delay_seconds: float
+    recheck_seconds: float
+    max_rechecks: int
+
+    def __post_init__(self) -> None:
+        # 마감 후 대기만큼 판단과 주문이 늦어지고, 다시 받는 동안에는 그 마켓의 잠금을 쥐어 실시간 손절이 밀리므로 짧게 둔다
+        if not 0 <= self.delay_seconds <= 60:
+            raise ValueError(f"candle_confirm.delay_seconds must be between 0 and 60: {self.delay_seconds}")
+        if not 0 < self.recheck_seconds <= 60:
+            raise ValueError(
+                f"candle_confirm.recheck_seconds must be greater than 0 and at most 60: {self.recheck_seconds}"
+            )
+        if (
+            not isinstance(self.max_rechecks, int)
+            or isinstance(self.max_rechecks, bool)
+            or not 1 <= self.max_rechecks <= 5
+        ):
+            raise ValueError(f"candle_confirm.max_rechecks must be an integer between 1 and 5: {self.max_rechecks!r}")
+
+
+# candle_confirm에서 항목을 빼면 쓰는 값. 업비트 1분봉을 마감 0·3·10·30초에 받아 본 결과,
+# 0초에는 바뀌는 경우가 있었고 3초부터는 30초와 같았다
+CANDLE_CONFIRM_DEFAULTS = CandleConfirmSettings(delay_seconds=3.0, recheck_seconds=2.0, max_rechecks=3)
+
+
+@dataclass(frozen=True, kw_only=True)
 class TradingConfig:
     """매매 설정 (매매 로직 2). 항목을 빼면 매매 로직 2.1의 기본값을 쓴다."""
 
@@ -198,6 +231,8 @@ class TradingConfig:
     stage_filter: StageFilterSettings | None = None
     # 없으면 변동성과 상관없이 신규 매수한다
     volatility_filter: VolatilityFilterSettings | None = None
+    # 있으면 캔들 마감 직후 바로 판단하지 않고, 기다렸다가 다시 받아 방금 마감된 캔들이 확정됐는지 확인한다
+    candle_confirm: CandleConfirmSettings | None = None
     # True면 업비트에 실제 주문을 낸다. 기본은 모의 실행이다. 모의 실행과 실거래는 신호 상태를 함께 쓰므로 둘 중 하나만 한다
     live: bool = False
 
@@ -222,6 +257,7 @@ def load_config(path: Path) -> TradingConfig:
             "exit",
             "stage_filter",
             "volatility_filter",
+            "candle_confirm",
             "live",
         },
     )
@@ -258,6 +294,7 @@ def load_config(path: Path) -> TradingConfig:
             volatility_filter=(
                 _parse_volatility_filter(root["volatility_filter"]) if "volatility_filter" in root else None
             ),
+            candle_confirm=_parse_candle_confirm(root["candle_confirm"]) if "candle_confirm" in root else None,
             live=_parse_live(root.get("live", False)),
         )
     except ConfigError:
@@ -428,6 +465,16 @@ def _parse_volatility_filter(value: object) -> VolatilityFilterSettings:
     return VolatilityFilterSettings(
         atr_period=_integer(section, "atr_period", "volatility_filter.atr_period", 14),
         min_atr_rate=_number(section["min_atr_rate"], "volatility_filter.min_atr_rate"),
+    )
+
+
+def _parse_candle_confirm(value: object) -> CandleConfirmSettings:
+    section = _object(value, "candle_confirm", {"delay_seconds", "recheck_seconds", "max_rechecks"})
+    d = CANDLE_CONFIRM_DEFAULTS
+    return CandleConfirmSettings(
+        delay_seconds=_number(section.get("delay_seconds", d.delay_seconds), "candle_confirm.delay_seconds"),
+        recheck_seconds=_number(section.get("recheck_seconds", d.recheck_seconds), "candle_confirm.recheck_seconds"),
+        max_rechecks=_integer(section, "max_rechecks", "candle_confirm.max_rechecks", d.max_rechecks),
     )
 
 

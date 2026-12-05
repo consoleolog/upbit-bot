@@ -35,5 +35,10 @@
   "volatility_filter": {
     "atr_period": 14,
     "min_atr_rate": 0.5
+  },
+  "candle_confirm": {
+    "delay_seconds": 3,
+    "recheck_seconds": 2,
+    "max_rechecks": 3
   }
 }

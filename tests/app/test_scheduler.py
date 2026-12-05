@@ -197,3 +197,49 @@ async def test_scheduler_does_not_repeat_close_when_clock_moves_back() -> None:
         await scheduler.run()
 
     assert closes == [datetime(2026, 1, 1, 0, 30, tzinfo=UTC), datetime(2026, 1, 1, 0, 31, tzinfo=UTC)]
+
+
+async def test_scheduler_submits_after_delay_with_close_time() -> None:
+    # 마감 직후 캔들에 마지막 체결이 반영될 때까지 기다렸다가 넘긴다. 작업은 마감 시각으로 만든다
+    clock = FakeClock(datetime(2026, 1, 1, 0, 10, tzinfo=UTC), ticks=2)
+    closes: list[tuple[datetime, datetime]] = []
+
+    def record(market: str, close: datetime) -> Job:
+        closes.append((close, clock.now))
+
+        async def job() -> None:
+            return None
+
+        return job
+
+    scheduler = CandleScheduler(
+        timeframe=Timeframe.MINUTE_30,
+        markets=["KRW-BTC"],
+        submit=lambda market, job: True,
+        job_factory=record,
+        clock=clock,
+        sleep=clock.sleep,
+        delay=timedelta(seconds=3),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await scheduler.run()
+
+    # 00:10 → 00:30:03까지, 이후 다음 마감 01:00 + 3초까지 (늦게 깨어난 3초를 다음 마감으로 오해하지 않는다)
+    assert clock.slept == [20 * 60 + 3, 30 * 60]
+    assert closes == [
+        (datetime(2026, 1, 1, 0, 30, tzinfo=UTC), datetime(2026, 1, 1, 0, 30, 3, tzinfo=UTC)),
+        (datetime(2026, 1, 1, 1, 0, tzinfo=UTC), datetime(2026, 1, 1, 1, 0, 3, tzinfo=UTC)),
+    ]
+
+
+@pytest.mark.parametrize("delay", [timedelta(seconds=-1), timedelta(minutes=30)])
+def test_scheduler_rejects_invalid_delay(delay: timedelta) -> None:
+    with pytest.raises(ValueError, match="delay"):
+        CandleScheduler(
+            timeframe=Timeframe.MINUTE_30,
+            markets=["KRW-BTC"],
+            submit=lambda market, job: True,
+            job_factory=lambda market, close: lambda: asyncio.sleep(0),
+            delay=delay,
+        )
