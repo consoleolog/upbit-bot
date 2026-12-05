@@ -6,7 +6,14 @@ from datetime import datetime
 from typing import Protocol
 
 from src.app.application import Job
-from src.app.config import ExitSettings, OrderSettings, StageFilterSettings, Timeframe, VolatilityFilterSettings
+from src.app.config import (
+    CandleConfirmSettings,
+    ExitSettings,
+    OrderSettings,
+    StageFilterSettings,
+    Timeframe,
+    VolatilityFilterSettings,
+)
 from src.connections.database import Database
 from src.exchange.candle import Candle
 from src.exchange.retry import retry_read
@@ -49,6 +56,7 @@ class MarketWorker:
         live: LiveTrader | None = None,
         stage_filter: StageFilterSettings | None = None,
         volatility_filter: VolatilityFilterSettings | None = None,
+        candle_confirm: CandleConfirmSettings | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._upbit = upbit
@@ -69,6 +77,8 @@ class MarketWorker:
         self._stage_filter = stage_filter
         # 있으면 마감된 캔들의 ATR 비율이 기준보다 작을 때 신규 매수하지 않는다
         self._volatility_filter = volatility_filter
+        # 있으면 캔들을 다시 받아 방금 마감된 캔들이 바뀌지 않았는지 확인한 뒤 판단한다 (마감 후 대기는 스케줄러가 한다)
+        self._candle_confirm = candle_confirm
         # 마켓별 마지막으로 계산한 스테이지 (상태 알림용). 봇이 시작한 뒤 아직 계산하지 않았으면 없다
         self._stages: dict[str, int | None] = {}
         self._indicator_infos = IndicatorInfoRepository()
@@ -85,14 +95,45 @@ class MarketWorker:
 
         return job
 
-    async def on_candle_close(self, market: str, close: datetime) -> None:
-        market_id = self._market_ids[market]
-        # 거래소 호출은 트랜잭션 밖에서 한다. 일시적인 실패(DNS 등)로 이번 마감의 판단을 놓치지 않게 다시 시도한다
-        candles = await retry_read(
+    async def _fetch_candles(self, market: str, close: datetime) -> list[Candle]:
+        # 일시적인 실패(DNS 등)로 이번 마감의 판단을 놓치지 않게 다시 시도한다
+        return await retry_read(
             lambda: self._upbit.get_candles(market, self._timeframe, close),
             what=f"candle fetch (market={market})",
             sleep=self._sleep,
         )
+
+    async def _confirm_last_candle(
+        self, market: str, close: datetime, candles: list[Candle], confirm: CandleConfirmSettings
+    ) -> list[Candle]:
+        """잠시 뒤 다시 받아 마지막 캔들(방금 마감된 캔들)이 같으면 그대로 쓴다.
+
+        다르면 아직 체결이 반영되는 중이었던 것이므로 다시 받기를 되풀이한다. 끝까지 바뀌면 마지막으로 받은 캔들을 쓴다.
+        """
+        for attempt in range(1, confirm.max_rechecks + 1):
+            await self._sleep(confirm.recheck_seconds)
+            again = await self._fetch_candles(market, close)
+            if (candles[-1] if candles else None) == (again[-1] if again else None):
+                return again
+            logger.info(
+                "just-closed candle changed on recheck (market=%s, close=%s, attempt=%d/%d)",
+                market,
+                close.isoformat(),
+                attempt,
+                confirm.max_rechecks,
+            )
+            candles = again
+        logger.warning(
+            "just-closed candle still changing; using the latest fetch (market=%s, close=%s)", market, close.isoformat()
+        )
+        return candles
+
+    async def on_candle_close(self, market: str, close: datetime) -> None:
+        market_id = self._market_ids[market]
+        # 거래소 호출은 트랜잭션 밖에서 한다
+        candles = await self._fetch_candles(market, close)
+        if self._candle_confirm is not None:
+            candles = await self._confirm_last_candle(market, close, candles, self._candle_confirm)
         if not candles:
             logger.warning("no closed candles (market=%s, close=%s)", market, close.isoformat())
             return

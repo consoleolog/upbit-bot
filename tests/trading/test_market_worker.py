@@ -8,7 +8,14 @@ from unittest.mock import MagicMock
 import pytest
 from pytest_mock import MockerFixture
 
-from src.app.config import ExitSettings, OrderSettings, StageFilterSettings, Timeframe, VolatilityFilterSettings
+from src.app.config import (
+    CandleConfirmSettings,
+    ExitSettings,
+    OrderSettings,
+    StageFilterSettings,
+    Timeframe,
+    VolatilityFilterSettings,
+)
 from src.connections.database import Database
 from src.exchange.candle import Candle
 from src.exchange.upbit_client import UpbitConnectionError
@@ -351,6 +358,7 @@ def _worker(
     sleeps: list[float] | None = None,
     stage_filter: StageFilterSettings | None = None,
     volatility_filter: VolatilityFilterSettings | None = None,
+    candle_confirm: CandleConfirmSettings | None = None,
 ) -> MarketWorker:
     async def sleep(seconds: float) -> None:
         if sleeps is not None:
@@ -369,6 +377,7 @@ def _worker(
         market_ids=market_ids,
         stage_filter=stage_filter,
         volatility_filter=volatility_filter,
+        candle_confirm=candle_confirm,
     )
 
 
@@ -442,6 +451,107 @@ async def test_missing_just_closed_candle_is_warned(caplog: pytest.LogCaptureFix
 
     assert "just-closed candle missing (market=KRW-BTC, expected=2026-01-09T23:30:00+00:00" in caplog.text
     assert "last=2026-01-09T23:00:00+00:00" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# 캔들 마감 확인 (다시 받아 방금 마감된 캔들이 바뀌지 않았는지 본다)
+# ---------------------------------------------------------------------------
+
+
+class SequenceUpbit(FakeUpbit):
+    """받을 때마다 정해 둔 응답을 차례로 돌려준다. 다 쓰면 마지막 응답을 되풀이한다."""
+
+    def __init__(self, responses: list[list[Candle]]) -> None:
+        super().__init__(responses[-1])
+        self.responses = responses
+
+    async def get_candles(self, market: str, timeframe: Timeframe, to: datetime) -> list[Candle]:
+        self.calls.append((market, timeframe, to))
+        return self.responses[min(len(self.calls), len(self.responses)) - 1]
+
+
+CONFIRM = CandleConfirmSettings(delay_seconds=3.0, recheck_seconds=2.0, max_rechecks=3)
+
+
+def _with_last_close(candles: list[Candle], close: Decimal) -> list[Candle]:
+    return [*candles[:-1], replace(candles[-1], close=close)]
+
+
+async def _confirm(responses: list[list[Candle]], sleeps: list[float]) -> tuple[list[Candle], SequenceUpbit]:
+    upbit = SequenceUpbit(responses)
+    worker = _worker(upbit, MagicMock(), {"KRW-BTC": 1}, sleeps, candle_confirm=CONFIRM)
+    first = await worker._fetch_candles("KRW-BTC", CLOSE)
+    return await worker._confirm_last_candle("KRW-BTC", CLOSE, first, CONFIRM), upbit
+
+
+async def test_confirm_uses_candles_when_last_candle_unchanged(caplog: pytest.LogCaptureFixture) -> None:
+    candles = _candles("KRW-BTC", 200, CLOSE)
+    sleeps: list[float] = []
+
+    caplog.set_level("INFO")
+    confirmed, upbit = await _confirm([candles, list(candles)], sleeps)
+
+    # 한 번 다시 받아 같으면 바로 판단한다
+    assert confirmed == candles
+    assert (len(upbit.calls), sleeps) == (2, [2.0])
+    assert "changed on recheck" not in caplog.text
+
+
+async def test_confirm_refetches_until_last_candle_settles(caplog: pytest.LogCaptureFixture) -> None:
+    # 마감 직후 마지막 체결이 반영되는 중이라 방금 마감된 캔들의 종가가 바뀐다
+    caplog.set_level("INFO")
+    candles = _candles("KRW-BTC", 200, CLOSE)
+    settled = _with_last_close(candles, candles[-1].close + 1)
+    sleeps: list[float] = []
+
+    confirmed, upbit = await _confirm([candles, settled, settled], sleeps)
+
+    assert confirmed == settled
+    assert (len(upbit.calls), sleeps) == (3, [2.0, 2.0])
+    assert "just-closed candle changed on recheck (market=KRW-BTC" in caplog.text
+    assert "still changing" not in caplog.text
+
+
+async def test_confirm_refetches_when_just_closed_candle_was_missing() -> None:
+    # 처음에는 방금 마감된 캔들이 아직 없었다
+    candles = _candles("KRW-BTC", 200, CLOSE)
+
+    confirmed, upbit = await _confirm([candles[:-1], candles, candles], [])
+
+    assert confirmed == candles
+    assert len(upbit.calls) == 3
+
+
+async def test_confirm_uses_latest_fetch_when_still_changing(caplog: pytest.LogCaptureFixture) -> None:
+    candles = _candles("KRW-BTC", 200, CLOSE)
+    responses = [_with_last_close(candles, candles[-1].close + i) for i in range(5)]
+    sleeps: list[float] = []
+
+    confirmed, upbit = await _confirm(responses, sleeps)
+
+    # 처음 받기 + 다시 받기 3번. 끝까지 바뀌면 판단을 놓치지 않게 마지막으로 받은 캔들로 판단한다
+    assert confirmed == responses[3]
+    assert (len(upbit.calls), sleeps) == (4, [2.0, 2.0, 2.0])
+    assert "just-closed candle still changing; using the latest fetch (market=KRW-BTC" in caplog.text
+
+
+async def test_candle_close_job_rechecks_when_confirm_on() -> None:
+    upbit = SequenceUpbit([[]])
+    sleeps: list[float] = []
+
+    await _worker(upbit, MagicMock(), {"KRW-BTC": 1}, sleeps, candle_confirm=CONFIRM).candle_close_job("KRW-BTC", T1)()
+
+    # 마감 후 대기는 스케줄러가 하므로 작업 안에서는 다시 받기 전 간격만 기다린다
+    assert (len(upbit.calls), sleeps) == (2, [2.0])
+
+
+async def test_candle_close_job_fetches_once_when_confirm_off() -> None:
+    upbit = SequenceUpbit([[]])
+    sleeps: list[float] = []
+
+    await _worker(upbit, MagicMock(), {"KRW-BTC": 1}, sleeps).candle_close_job("KRW-BTC", T1)()
+
+    assert (len(upbit.calls), sleeps) == (1, [])
 
 
 # ---------------------------------------------------------------------------
