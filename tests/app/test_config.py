@@ -604,3 +604,9 @@ def test_invalid_candle_confirm_rejected(tmp_path: Path, value: object, message:
     with pytest.raises(ConfigError, match=message):
         load_config(_write(tmp_path, _with(("candle_confirm",), value)))
 
+
+@pytest.mark.parametrize("path", [REPO_CONFIG, PAPER_CONFIG], ids=["live", "paper"])
+def test_repository_configs_confirm_just_closed_candle(path: Path) -> None:
+    # 마감 3초 뒤에 받고 2초 뒤 다시 받아 방금 마감된 캔들이 같은지 확인한다
+    expected = CandleConfirmSettings(delay_seconds=3.0, recheck_seconds=2.0, max_rechecks=3)
+    assert load_config(path).candle_confirm == expected
