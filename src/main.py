@@ -4,7 +4,7 @@ import logging
 import os
 import sys
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from src.app.application import Application
@@ -98,12 +98,18 @@ async def run(
                 order_settings=config.order,
                 stage_filter=config.stage_filter,
                 volatility_filter=config.volatility_filter,
+                candle_confirm=config.candle_confirm,
             )
             scheduler = CandleScheduler(
                 timeframe=config.timeframe,
                 markets=config.markets,
                 submit=app.submit,
                 job_factory=worker.candle_close_job,
+                delay=(
+                    timedelta(0)
+                    if config.candle_confirm is None
+                    else timedelta(seconds=config.candle_confirm.delay_seconds)
+                ),
             )
             app.add_service(f"scheduler:{config.timeframe}", scheduler.run)
             # 캔들 마감 사이에는 현재가로 보유 중인 포지션의 손절·익절만 판단한다 (매매 로직 5.1)

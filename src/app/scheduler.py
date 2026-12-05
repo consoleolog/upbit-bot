@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from src.app.application import Job
 from src.app.config import Timeframe
@@ -41,13 +41,19 @@ class CandleScheduler:
         job_factory: JobFactory,
         clock: Clock = utc_now,
         sleep: Sleep = asyncio.sleep,
+        delay: timedelta = timedelta(0),
     ) -> None:
+        if delay < timedelta(0) or delay >= timeframe.duration:
+            raise ValueError(f"delay must be at least 0 and shorter than the timeframe: {delay}")
         self._timeframe = timeframe
         self._markets = tuple(markets)
         self._submit = submit
         self._job_factory = job_factory
         self._clock = clock
         self._sleep = sleep
+        # 마감 후 이만큼 기다렸다가 작업을 넘긴다. 마감 직후에는 마지막 몇 초의 체결이 캔들에 반영되지 않았을 수 있다.
+        # 작업 안에서 기다리면 그동안 그 마켓의 잠금을 쥐어 실시간 손절이 밀리므로 넘기기 전에 기다린다
+        self._delay = delay
 
     async def run(self) -> None:
         """취소될 때까지 캔들 마감마다 작업을 넘긴다. 같은 마감 시각의 작업은 한 번만 넘긴다."""
@@ -59,7 +65,7 @@ class CandleScheduler:
             if last_close is not None and close <= last_close:
                 # 시계가 뒤로 조정되면 이미 넘긴 마감이 다시 계산될 수 있다
                 close = last_close + self._timeframe.duration
-            await self._sleep_until(close)
+            await self._sleep_until(close + self._delay)
             logger.info("candle closed (timeframe=%s, close=%s)", self._timeframe, close.isoformat())
             for market in self._markets:
                 self._submit(market, self._job_factory(market, close))

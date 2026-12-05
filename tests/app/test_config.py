@@ -9,6 +9,7 @@ import pytest
 from src.app.config import (
     AddBuyBase,
     AddBuyTrigger,
+    CandleConfirmSettings,
     ConfigError,
     ExitSettings,
     OrderSettings,
@@ -557,3 +558,49 @@ def test_volatility_filter_blocks_quiet_market(rate: float | None, allowed: bool
 def test_repository_configs_block_entry_in_quiet_market(path: Path) -> None:
     # ATR(14) / 종가가 0.5% 미만인 조용한 시장에서는 신규 매수하지 않는다
     assert load_config(path).volatility_filter == VolatilityFilterSettings(atr_period=14, min_atr_rate=0.5)
+
+
+# ---------------------------------------------------------------------------
+# 캔들 마감 확인
+# ---------------------------------------------------------------------------
+
+
+def test_candle_confirm_off_by_default(tmp_path: Path) -> None:
+    assert load_config(_write(tmp_path, FULL)).candle_confirm is None
+
+
+def test_candle_confirm_is_read(tmp_path: Path) -> None:
+    value = {"delay_seconds": 5, "recheck_seconds": 1.5, "max_rechecks": 2}
+
+    config = load_config(_write(tmp_path, _with(("candle_confirm",), value)))
+
+    assert config.candle_confirm == CandleConfirmSettings(delay_seconds=5.0, recheck_seconds=1.5, max_rechecks=2)
+
+
+def test_candle_confirm_defaults(tmp_path: Path) -> None:
+    # 업비트 1분봉을 마감 0·3·10·30초에 받아 본 결과 0초에는 바뀌는 경우가 있었고 3초부터는 같았다
+    config = load_config(_write(tmp_path, _with(("candle_confirm",), {})))
+
+    assert config.candle_confirm == CandleConfirmSettings(delay_seconds=3.0, recheck_seconds=2.0, max_rechecks=3)
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ([], "candle_confirm must be a JSON object"),
+        ({"delay": 3}, "unknown keys in candle_confirm"),
+        ({"delay_seconds": "3"}, "finite number"),
+        ({"delay_seconds": -1}, "between 0 and 60"),
+        ({"delay_seconds": 61}, "between 0 and 60"),
+        ({"recheck_seconds": 0}, "greater than 0"),
+        ({"recheck_seconds": 61}, "at most 60"),
+        ({"max_rechecks": 0}, "between 1 and 5"),
+        ({"max_rechecks": 6}, "between 1 and 5"),
+        ({"max_rechecks": 2.0}, "integer"),
+        ({"max_rechecks": True}, "integer"),
+    ],
+)
+def test_invalid_candle_confirm_rejected(tmp_path: Path, value: object, message: str) -> None:
+    with pytest.raises(ConfigError, match=message):
+        load_config(_write(tmp_path, _with(("candle_confirm",), value)))
+
