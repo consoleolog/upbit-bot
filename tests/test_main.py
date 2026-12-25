@@ -9,7 +9,7 @@ import pytest
 from pytest_mock import MockerFixture
 
 from src.app.application import Application
-from src.app.config import Timeframe, TradingConfig
+from src.app.config import GrandCycleSettings, Timeframe, TradingConfig
 from src.app.notifier import DiscordNotifier
 from src.connections.database import Database, DatabaseConfig
 from src.exchange.account import Account, OrderChance
@@ -165,6 +165,33 @@ async def test_run_feeds_tickers_to_realtime_exit(mocker: MockerFixture) -> None
     exit_kwargs = realtime_exit.call_args.kwargs
     assert exit_kwargs["market_ids"] == {"KRW-BTC": 1}
     assert exit_kwargs["submit"].__func__ is Application.submit
+
+
+async def test_run_starts_grand_cycle_when_configured(mocker: MockerFixture) -> None:
+    mocker.patch("src.main.Database.connect", new_callable=mocker.AsyncMock)
+    mocker.patch("src.main.Database.close", new_callable=mocker.AsyncMock)
+    ids = {"KRW-BTC": 1, "KRW-XRP": 2}
+    mocker.patch(
+        "src.main.register_markets",
+        new_callable=mocker.AsyncMock,
+        side_effect=lambda _, markets: {market: ids[market] for market in markets},
+    )
+    mocker.patch("src.main.Application.run", new_callable=mocker.AsyncMock)
+    add_service = mocker.spy(Application, "add_service")
+    cycle = mocker.patch("src.main.GrandCyclePaper")
+    worker = mocker.patch("src.main.MarketWorker")
+    notifier = mocker.Mock()
+    settings = GrandCycleSettings(markets=("KRW-XRP",))
+    config = TradingConfig(timeframe=Timeframe.MINUTE_15, markets=("KRW-BTC",), grand_cycle=settings)
+
+    await run(Path("config.json"), config, DB_CONFIG, notifier=notifier)
+
+    assert "grand-cycle" in [call.args[1] for call in add_service.call_args_list]
+    assert cycle.call_args.kwargs["settings"] is settings
+    assert cycle.call_args.kwargs["market_ids"] == {"KRW-XRP": 2}
+    # 기존 매매 로직의 마켓에는 섞이지 않는다
+    assert worker.call_args.kwargs["market_ids"] == {"KRW-BTC": 1}
+    assert "대순환 모의 (일봉) · KRW-XRP" in notifier.notify.call_args.args[0]
 
 
 async def test_run_closes_database_when_market_registration_fails(mocker: MockerFixture) -> None:

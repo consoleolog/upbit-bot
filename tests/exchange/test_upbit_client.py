@@ -425,6 +425,16 @@ async def test_get_candles_uses_timeframe_unit(timeframe: Timeframe, unit: str) 
     assert request.url.path == f"/v1/candles/minutes/{unit}"
 
 
+async def test_get_daily_candles() -> None:
+    response = [_raw_candle(candle_date_time_utc="2026-01-01T00:00:00")]
+
+    candles, request = await _get_candles(response, timeframe=Timeframe.DAY_1, to=datetime(2026, 1, 2, tzinfo=UTC))
+
+    assert [candle.start for candle in candles] == [datetime(2026, 1, 1, tzinfo=UTC)]
+    assert request.url.path == "/v1/candles/days"
+    assert dict(request.url.params) == {"market": "KRW-BTC", "count": "200", "to": "2026-01-02T00:00:00Z"}
+
+
 async def test_get_candles_sends_to_in_utc() -> None:
     seen: list[httpx.Request] = []
     client = UpbitClient(

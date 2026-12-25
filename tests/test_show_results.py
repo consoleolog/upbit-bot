@@ -8,13 +8,14 @@ from pytest_mock import MockerFixture
 
 from src.app.config import ExitSettings
 from src.connections.database import DatabaseConfig
+from src.repositories.cycle_position import CyclePositionRepository
 from src.repositories.market import MarketRepository
 from src.repositories.models import LiveOrderState
 from src.repositories.order import OrderRepository
 from src.repositories.paper_position import PaperPositionRepository
 from src.repositories.position import PositionRepository
 from src.show_results import live_report, main, paper_report, show
-from src.trading.reasons import Reason
+from src.trading.reasons import CycleExitReason, Reason
 
 T0 = datetime(2026, 11, 1, 0, 30, tzinfo=UTC)  # 한국 시간 11-01 09:30
 
@@ -112,6 +113,32 @@ async def test_paper_report(conn: asyncpg.Connection) -> None:
     lines = await paper_report(conn, limit=1000)
 
     assert f"  {symbol}  STOP_LOSS  -3.097%  11-01 09:30 → 11-01 10:00" in lines
+
+
+@pytest.mark.integration
+async def test_paper_report_shows_grand_cycle(conn: asyncpg.Connection) -> None:
+    repo = CyclePositionRepository()
+    day = datetime(2026, 11, 1, tzinfo=UTC)
+    (held, held_id), (sold, sold_id) = await _market(conn), await _market(conn)
+    for market_id in (held_id, sold_id):
+        opened = await repo.open(
+            conn, market_id=market_id, entry_time=day, entry_price=Decimal(1000), stop_price=Decimal(900)
+        )
+        assert opened is not None
+    await repo.sell_half(conn, position_id=opened.position_id, time=day + timedelta(days=1), price=Decimal(1200))
+    await repo.close(
+        conn,
+        position_id=opened.position_id,
+        time=day + timedelta(days=3),
+        price=Decimal(1100),
+        reason=CycleExitReason.SIGNAL_CROSS,
+        net_profit_rate=Decimal("14.885"),
+    )
+
+    lines = _section(await paper_report(conn, limit=1000), "대순환 모의 포지션")
+
+    assert f"  {held}  보유 중  매수가 1,000  손절가 900  매수 2026-11-01" in lines
+    assert f"  {sold}  SIGNAL_CROSS  절반 매도함  +14.885%  2026-11-01 → 2026-11-04" in lines
 
 
 @pytest.mark.integration

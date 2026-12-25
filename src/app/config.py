@@ -18,7 +18,7 @@ class ConfigError(ValueError):
 
 
 class Timeframe(StrEnum):
-    """업비트 분 캔들 단위."""
+    """업비트 캔들 단위. 일봉은 대순환(grand_cycle)만 쓰고, 설정의 timeframe에는 쓸 수 없다."""
 
     MINUTE_1 = "1m"
     MINUTE_3 = "3m"
@@ -28,9 +28,12 @@ class Timeframe(StrEnum):
     MINUTE_30 = "30m"
     MINUTE_60 = "60m"
     MINUTE_240 = "240m"
+    DAY_1 = "1d"
 
     @property
     def duration(self) -> timedelta:
+        if self is Timeframe.DAY_1:
+            return timedelta(days=1)
         return timedelta(minutes=int(self.value.removesuffix("m")))
 
 
@@ -215,6 +218,37 @@ class CandleConfirmSettings:
 CANDLE_CONFIRM_DEFAULTS = CandleConfirmSettings(delay_seconds=3.0, recheck_seconds=2.0, max_rechecks=3)
 
 
+# 대순환 EMA 기간의 상한. 일봉 200개로 계산하므로, 기간이 길면 EMA 초기 값의 차이가 남아 판단이 달라진다
+MAX_CYCLE_EMA = 40
+
+
+@dataclass(frozen=True, kw_only=True)
+class GrandCycleSettings:
+    """이동평균선 대순환 MACD (일봉, 모의 실행만). 기존 매매 로직과 따로 판단하고 따로 기록한다.
+
+    기본값은 백테스트로 검증한 값이다: EMA 5/8/13, MACD 시그널 9, 손절가는 최근 10개 일봉의 최저가.
+    """
+
+    markets: tuple[str, ...]
+    ema_short: int = 5
+    ema_mid: int = 8
+    ema_long: int = 13
+    macd_signal: int = 9
+    # 손절가를 정할 때 보는 캔들 수 (매수를 판단한 캔들 포함)
+    stop_candles: int = 10
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.ema_short < self.ema_mid < self.ema_long <= MAX_CYCLE_EMA:
+            raise ValueError(
+                f"grand_cycle ema periods must satisfy 1 <= short < mid < long <= {MAX_CYCLE_EMA}: "
+                f"{self.ema_short}, {self.ema_mid}, {self.ema_long}"
+            )
+        if not 1 <= self.macd_signal <= MAX_CYCLE_EMA:
+            raise ValueError(f"grand_cycle.macd_signal must be between 1 and {MAX_CYCLE_EMA}: {self.macd_signal}")
+        if not 1 <= self.stop_candles <= 60:
+            raise ValueError(f"grand_cycle.stop_candles must be between 1 and 60: {self.stop_candles}")
+
+
 @dataclass(frozen=True, kw_only=True)
 class TradingConfig:
     """매매 설정 (매매 로직 2). 항목을 빼면 매매 로직 2.1의 기본값을 쓴다."""
@@ -233,6 +267,8 @@ class TradingConfig:
     volatility_filter: VolatilityFilterSettings | None = None
     # 있으면 캔들 마감 직후 바로 판단하지 않고, 기다렸다가 다시 받아 방금 마감된 캔들이 확정됐는지 확인한다
     candle_confirm: CandleConfirmSettings | None = None
+    # 있으면 기존 매매 로직과 별개로 대순환(일봉) 모의 매매도 함께 한다. 실거래(live)와는 함께 쓸 수 없다
+    grand_cycle: GrandCycleSettings | None = None
     # True면 업비트에 실제 주문을 낸다. 기본은 모의 실행이다. 모의 실행과 실거래는 신호 상태를 함께 쓰므로 둘 중 하나만 한다
     live: bool = False
 
@@ -258,6 +294,7 @@ def load_config(path: Path) -> TradingConfig:
             "stage_filter",
             "volatility_filter",
             "candle_confirm",
+            "grand_cycle",
             "live",
         },
     )
@@ -295,6 +332,7 @@ def load_config(path: Path) -> TradingConfig:
                 _parse_volatility_filter(root["volatility_filter"]) if "volatility_filter" in root else None
             ),
             candle_confirm=_parse_candle_confirm(root["candle_confirm"]) if "candle_confirm" in root else None,
+            grand_cycle=_parse_grand_cycle(root["grand_cycle"]) if "grand_cycle" in root else None,
             live=_parse_live(root.get("live", False)),
         )
     except ConfigError:
@@ -302,6 +340,9 @@ def load_config(path: Path) -> TradingConfig:
     except ValueError as error:
         # 설정 클래스의 검증 오류(ValueError)도 설정 오류로 알린다
         raise ConfigError(str(error)) from error
+    if config.live and config.grand_cycle is not None:
+        # 대순환은 모의 실행만 구현돼 있다. 실거래 설정에 넣고 실제로 산다고 오해하지 않게 막는다
+        raise ConfigError("grand_cycle is paper only and cannot be used with live")
     stage_filter = config.stage_filter
     if stage_filter is not None:
         over_bought = config.signal.stochastic.over_bought
@@ -321,21 +362,21 @@ def _parse_live(value: object) -> bool:
 
 
 def _parse_timeframe(value: object) -> Timeframe:
-    try:
-        return Timeframe(value)
-    except ValueError as error:
-        allowed = ", ".join(t.value for t in Timeframe)
-        raise ConfigError(f"timeframe must be one of {allowed}: {value!r}") from error
+    # 일봉은 대순환만 쓴다. 기존 매매 로직과 감시 스크립트(watchdog)는 분 캔들만 다룬다
+    minutes = [t for t in Timeframe if t is not Timeframe.DAY_1]
+    if value not in [t.value for t in minutes]:
+        raise ConfigError(f"timeframe must be one of {', '.join(t.value for t in minutes)}: {value!r}")
+    return Timeframe(value)
 
 
-def _parse_markets(value: object) -> tuple[str, ...]:
+def _parse_markets(value: object, name: str = "markets") -> tuple[str, ...]:
     if not isinstance(value, list) or not value:
-        raise ConfigError("markets must be a non-empty list")
+        raise ConfigError(f"{name} must be a non-empty list")
     for market in value:
         if not isinstance(market, str) or not market.startswith(MARKET_PREFIX) or market == MARKET_PREFIX:
             raise ConfigError(f"market must be a KRW market code like KRW-BTC: {market!r}")
     if len(set(value)) != len(value):
-        raise ConfigError("markets must not contain duplicates")
+        raise ConfigError(f"{name} must not contain duplicates")
     return tuple(value)
 
 
@@ -475,6 +516,20 @@ def _parse_candle_confirm(value: object) -> CandleConfirmSettings:
         delay_seconds=_number(section.get("delay_seconds", d.delay_seconds), "candle_confirm.delay_seconds"),
         recheck_seconds=_number(section.get("recheck_seconds", d.recheck_seconds), "candle_confirm.recheck_seconds"),
         max_rechecks=_integer(section, "max_rechecks", "candle_confirm.max_rechecks", d.max_rechecks),
+    )
+
+
+def _parse_grand_cycle(value: object) -> GrandCycleSettings:
+    section = _object(value, "grand_cycle", {"markets", "ema", "macd_signal", "stop_candles"})
+    ema = _object(section.get("ema", {}), "grand_cycle.ema", {"short", "mid", "long"})
+    d = GrandCycleSettings
+    return GrandCycleSettings(
+        markets=_parse_markets(section.get("markets"), "grand_cycle.markets"),
+        ema_short=_integer(ema, "short", "grand_cycle.ema.short", d.ema_short),
+        ema_mid=_integer(ema, "mid", "grand_cycle.ema.mid", d.ema_mid),
+        ema_long=_integer(ema, "long", "grand_cycle.ema.long", d.ema_long),
+        macd_signal=_integer(section, "macd_signal", "grand_cycle.macd_signal", d.macd_signal),
+        stop_candles=_integer(section, "stop_candles", "grand_cycle.stop_candles", d.stop_candles),
     )
 
 

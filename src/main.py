@@ -18,6 +18,7 @@ from src.exchange.upbit_auth import UpbitCredentials
 from src.exchange.upbit_client import UpbitClient, UpbitError
 from src.repositories.market import MarketRepository
 from src.repositories.models import MarketHalt
+from src.trading.grand_cycle import GrandCyclePaper
 from src.trading.live import LiveExecutor
 from src.trading.live_trader import LiveTrader
 from src.trading.market_worker import MarketWorker
@@ -118,6 +119,17 @@ async def run(
             )
             feed = TickerFeed(markets=config.markets, on_ticker=realtime_exit.on_ticker)
             app.add_service("ticker", feed.run)
+            if config.grand_cycle is not None:
+                # 기존 매매 로직과 별개인 대순환(일봉) 모의 매매. 포지션은 따로 기록한다
+                cycle = GrandCyclePaper(
+                    upbit=upbit,
+                    database=database,
+                    settings=config.grand_cycle,
+                    market_ids=await register_markets(database, config.grand_cycle.markets),
+                    submit=app.submit,
+                    notifier=notifier,
+                )
+                app.add_service("grand-cycle", cycle.run)
             if isinstance(notifier, DiscordNotifier):
                 app.add_service("notifier", notifier.run)
             if executor is not None:
@@ -141,6 +153,8 @@ async def run(
             app.add_service("status-report", reporter.run)
             started = f"[봇 시작] {'실거래' if config.live else '모의 실행'} · {', '.join(config.markets)} · {config.timeframe}"
             halted = "".join(f"\n🚨 매매 중단 중: {market} ({halt.reason})" for market, halt in halts.items())
+            if config.grand_cycle is not None:
+                started += f"\n대순환 모의 (일봉) · {', '.join(config.grand_cycle.markets)}"
             notifier.notify(started + halted)
             await app.run()
     finally:
