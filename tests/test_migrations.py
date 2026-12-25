@@ -21,6 +21,11 @@ CONSTRAINTS = """
     JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace n ON n.oid = t.relnamespace
     WHERE n.nspname = $1 AND t.relname = $2 ORDER BY conname
 """
+# 인덱스 정의에는 스키마 이름이 들어 있어 빼고 비교한다
+INDEXES = """
+    SELECT indexname, replace(indexdef, schemaname || '.', '') FROM pg_indexes
+    WHERE schemaname = $1 AND tablename = $2 ORDER BY indexname
+"""
 
 
 @pytest.mark.parametrize("migration", MIGRATIONS, ids=lambda path: path.name)
@@ -36,15 +41,22 @@ async def test_migration_can_be_applied_again(conn: asyncpg.Connection, migratio
     await conn.execute(migration.read_text(encoding="utf-8"))
 
 
+@pytest.mark.parametrize(
+    ("migration", "table"),
+    [
+        ("20261119-01-create-market-halt.sql", "market_halt"),
+        ("20261225-01-create-cycle-position.sql", "cycle_position"),
+    ],
+)
 @pytest.mark.integration
-async def test_market_halt_migration_matches_schema(conn: asyncpg.Connection) -> None:
+async def test_migration_matches_schema(conn: asyncpg.Connection, migration: str, table: str) -> None:
     # 빈 스키마에 마이그레이션을 적용해 schema.sql로 만든 테이블과 비교한다. 트랜잭션이 끝나면 롤백된다
     await conn.execute("CREATE SCHEMA migration_check")
     await conn.execute("SET LOCAL search_path TO migration_check, public")
-    await conn.execute((MIGRATION_DIR / "20261119-01-create-market-halt.sql").read_text(encoding="utf-8"))
+    await conn.execute((MIGRATION_DIR / migration).read_text(encoding="utf-8"))
 
-    for query in (COLUMNS, CONSTRAINTS):
-        migrated = await conn.fetch(query, "migration_check", "market_halt")
-        expected = await conn.fetch(query, "public", "market_halt")
+    for query in (COLUMNS, CONSTRAINTS, INDEXES):
+        migrated = await conn.fetch(query, "migration_check", table)
+        expected = await conn.fetch(query, "public", table)
         assert migrated
         assert [tuple(row) for row in migrated] == [tuple(row) for row in expected]

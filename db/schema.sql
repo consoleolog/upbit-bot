@@ -82,6 +82,45 @@ CREATE TABLE paper_position (
 -- 마켓당 열린 포지션은 하나 (매매 로직 5.1). 같은 마켓을 두 번 사는 것을 DB에서 막는다
 CREATE UNIQUE INDEX paper_position_open_market ON paper_position (market_id) WHERE status = 'OPEN';
 
+-- 이동평균선 대순환(일봉) 모의 포지션. 기존 매매 로직의 모의 포지션(paper_position)과 따로 기록한다.
+-- 시각은 모두 판단한 일봉의 시작 시각이고, 가격은 그 캔들의 종가(손절은 손절가)로 체결됐다고 본다.
+CREATE TABLE cycle_position (
+    position_id      bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    market_id        int         NOT NULL REFERENCES market (market_id),
+    status           varchar(10) NOT NULL DEFAULT 'OPEN',
+    entry_time       timestamptz NOT NULL,
+    entry_price      numeric     NOT NULL,
+    -- 매수할 때 정한 손절가 (매수 캔들까지 최근 캔들의 최저가). 보유 중에는 바꾸지 않는다
+    stop_price       numeric     NOT NULL,
+    -- 매도를 마지막으로 판단한 캔들. 봇이 꺼져 있던 동안의 캔들을 빠짐없이, 한 번씩만 판단하는 데 쓴다
+    last_candle_time timestamptz NOT NULL,
+    -- 절반 매도 (한 번만). 없으면 NULL
+    half_time        timestamptz,
+    half_price       numeric,
+    exit_time        timestamptz,
+    exit_price       numeric,
+    exit_reason      varchar(20),
+    net_profit_rate  numeric,
+    created_at       timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT cycle_position_status_check CHECK (status IN ('OPEN', 'CLOSED')),
+    CONSTRAINT cycle_position_price_check CHECK (stop_price > 0 AND entry_price >= stop_price),
+    CONSTRAINT cycle_position_last_candle_check CHECK (last_candle_time >= entry_time),
+    CONSTRAINT cycle_position_half_check CHECK (
+        (half_time IS NULL AND half_price IS NULL)
+        OR (half_time IS NOT NULL AND half_price IS NOT NULL AND half_time > entry_time AND half_price > 0)
+    ),
+    CONSTRAINT cycle_position_exit_reason_check CHECK (exit_reason IN ('STOP_LOSS', 'SIGNAL_CROSS')),
+    CONSTRAINT cycle_position_exit_check CHECK (
+        (status = 'OPEN' AND exit_time IS NULL AND exit_price IS NULL AND exit_reason IS NULL AND net_profit_rate IS NULL)
+        OR (status = 'CLOSED' AND exit_time IS NOT NULL AND exit_price IS NOT NULL AND exit_price > 0
+            AND exit_reason IS NOT NULL AND net_profit_rate IS NOT NULL)
+    ),
+    CONSTRAINT cycle_position_exit_time_check CHECK (exit_time > entry_time AND (half_time IS NULL OR exit_time > half_time))
+);
+
+-- 마켓당 열린 포지션은 하나
+CREATE UNIQUE INDEX cycle_position_open_market ON cycle_position (market_id) WHERE status = 'OPEN';
+
 -- 실거래 주문. 거래소에 보내기 전에 기록하고, identifier를 업비트 주문의 identifier로 보낸다.
 -- 응답을 받지 못하거나 봇이 멈춰도 다시 보내지 않고 identifier로 거래소에 조회해 결과를 확인한다 (매매 로직 5.1).
 -- 시장가 주문만 쓴다: 매수(bid)는 원화 금액으로(업비트 ord_type=price), 매도(ask)는 수량으로(ord_type=market) 주문한다.

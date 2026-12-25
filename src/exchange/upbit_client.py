@@ -184,10 +184,10 @@ class UpbitClient:
             raise ValueError(f"to must be a past {timeframe} candle boundary: {to.isoformat()}")
         if not 1 <= count <= MAX_CANDLES:
             raise ValueError(f"count must be between 1 and {MAX_CANDLES}")
-        minutes = int(timeframe.duration.total_seconds()) // 60
+        unit = "days" if timeframe is Timeframe.DAY_1 else f"minutes/{int(timeframe.duration.total_seconds()) // 60}"
         params = {"market": market, "count": count, "to": to.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")}
         await self._candle_limiter.acquire()
-        raw = await self._request("GET", f"/v1/candles/minutes/{minutes}", params)
+        raw = await self._request("GET", f"/v1/candles/{unit}", params)
         if not isinstance(raw, list) or len(raw) > count:
             raise UpbitResponseError(f"unexpected candle response for {market}: {type(raw).__name__}")
         candles = sorted((_parse_candle(item) for item in raw), key=lambda candle: candle.start)
