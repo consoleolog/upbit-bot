@@ -306,17 +306,22 @@ def test_paper_config_is_paper_with_more_markets_previous_add_buy_and_15m() -> N
     assert paper.order.stop_loss_after_adds is True
 
 
-def test_paper_config_differs_from_live_only_in_markets_add_buy_timeframe_and_entry_max() -> None:
+def test_paper_config_differs_from_live_only_in_expected_settings() -> None:
     paper, live = load_config(PAPER_CONFIG), load_config(REPO_CONFIG)
     assert paper.stage_filter is not None and live.stage_filter is not None
 
-    # 마켓, 추가 매수 기준, 캔들 주기, 스테이지별 신규 매수 %K·%D 상한만 다르다.
+    # 모의 봇에서만 대순환(일봉, 검증한 기본값)을 함께 돌린다
+    assert paper.grand_cycle == GrandCycleSettings(
+        markets=("KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-LINK", "KRW-AVAX", "KRW-AAVE")
+    )
+    # 기존 매매 로직은 마켓, 추가 매수 기준, 캔들 주기, 스테이지별 신규 매수 %K·%D 상한만 다르다.
     # 그 밖의 매매 기준은 실거래와 같아야 비교 시험이 된다
     assert (
         replace(
             paper,
             markets=live.markets,
             live=live.live,
+            grand_cycle=None,
             timeframe=live.timeframe,
             order=replace(paper.order, add_buy_base=live.order.add_buy_base),
             stage_filter=replace(paper.stage_filter, stochastic_entry_max=live.stage_filter.stochastic_entry_max),

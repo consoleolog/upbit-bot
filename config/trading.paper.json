@@ -41,5 +41,11 @@
     "delay_seconds": 3,
     "recheck_seconds": 2,
     "max_rechecks": 3
+  },
+  "grand_cycle": {
+    "markets": ["KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-LINK", "KRW-AVAX", "KRW-AAVE"],
+    "ema": { "short": 5, "mid": 8, "long": 13 },
+    "macd_signal": 9,
+    "stop_candles": 10
   }
 }
