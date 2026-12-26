@@ -10,7 +10,7 @@ from typing import Self
 import asyncpg
 
 from src.exchange.order import OrderSide
-from src.trading.reasons import Reason
+from src.trading.reasons import CycleExitReason, Reason
 from src.trading.signals import CrossState, OverState
 
 
@@ -130,6 +130,45 @@ class PaperPosition:
             net_profit_rate=row["net_profit_rate"],
             buy_count=row["buy_count"],
             units=row["units"],
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class CyclePosition:
+    """대순환(일봉) 모의 포지션. 시각은 모두 판단한 일봉의 시작 시각이다."""
+
+    position_id: int
+    market_id: int
+    status: PositionStatus
+    entry_time: datetime
+    entry_price: Decimal
+    stop_price: Decimal
+    # 매도를 마지막으로 판단한 캔들
+    last_candle_time: datetime
+    # 절반 매도. 아직 하지 않았으면 None
+    half_time: datetime | None
+    half_price: Decimal | None
+    exit_time: datetime | None
+    exit_price: Decimal | None
+    exit_reason: CycleExitReason | None
+    net_profit_rate: Decimal | None
+
+    @classmethod
+    def from_record(cls, row: asyncpg.Record) -> Self:
+        return cls(
+            position_id=row["position_id"],
+            market_id=row["market_id"],
+            status=PositionStatus(row["status"]),
+            entry_time=row["entry_time"],
+            entry_price=row["entry_price"],
+            stop_price=row["stop_price"],
+            last_candle_time=row["last_candle_time"],
+            half_time=row["half_time"],
+            half_price=row["half_price"],
+            exit_time=row["exit_time"],
+            exit_price=row["exit_price"],
+            exit_reason=None if row["exit_reason"] is None else CycleExitReason(row["exit_reason"]),
+            net_profit_rate=row["net_profit_rate"],
         )
 
 

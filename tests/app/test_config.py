@@ -12,6 +12,7 @@ from src.app.config import (
     CandleConfirmSettings,
     ConfigError,
     ExitSettings,
+    GrandCycleSettings,
     OrderSettings,
     StageFilterSettings,
     StopLossBy,
@@ -40,7 +41,7 @@ def test_load_valid_config(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("timeframe", "minutes"),
-    [("1m", 1), ("3m", 3), ("5m", 5), ("10m", 10), ("15m", 15), ("30m", 30), ("60m", 60), ("240m", 240)],
+    [("1m", 1), ("3m", 3), ("5m", 5), ("10m", 10), ("15m", 15), ("30m", 30), ("60m", 60), ("240m", 240), ("1d", 1440)],
 )
 def test_timeframe_duration(timeframe: str, minutes: int) -> None:
     assert Timeframe(timeframe).duration == timedelta(minutes=minutes)
@@ -305,17 +306,22 @@ def test_paper_config_is_paper_with_more_markets_previous_add_buy_and_15m() -> N
     assert paper.order.stop_loss_after_adds is True
 
 
-def test_paper_config_differs_from_live_only_in_markets_add_buy_timeframe_and_entry_max() -> None:
+def test_paper_config_differs_from_live_only_in_expected_settings() -> None:
     paper, live = load_config(PAPER_CONFIG), load_config(REPO_CONFIG)
     assert paper.stage_filter is not None and live.stage_filter is not None
 
-    # 마켓, 추가 매수 기준, 캔들 주기, 스테이지별 신규 매수 %K·%D 상한만 다르다.
+    # 모의 봇에서만 대순환(일봉, 검증한 기본값)을 함께 돌린다
+    assert paper.grand_cycle == GrandCycleSettings(
+        markets=("KRW-BTC", "KRW-ETH", "KRW-SOL", "KRW-LINK", "KRW-AVAX", "KRW-AAVE")
+    )
+    # 기존 매매 로직은 마켓, 추가 매수 기준, 캔들 주기, 스테이지별 신규 매수 %K·%D 상한만 다르다.
     # 그 밖의 매매 기준은 실거래와 같아야 비교 시험이 된다
     assert (
         replace(
             paper,
             markets=live.markets,
             live=live.live,
+            grand_cycle=None,
             timeframe=live.timeframe,
             order=replace(paper.order, add_buy_base=live.order.add_buy_base),
             stage_filter=replace(paper.stage_filter, stochastic_entry_max=live.stage_filter.stochastic_entry_max),
@@ -610,3 +616,64 @@ def test_repository_configs_confirm_just_closed_candle(path: Path) -> None:
     # 마감 3초 뒤에 받고 2초 뒤 다시 받아 방금 마감된 캔들이 같은지 확인한다
     expected = CandleConfirmSettings(delay_seconds=3.0, recheck_seconds=2.0, max_rechecks=3)
     assert load_config(path).candle_confirm == expected
+
+
+def test_daily_timeframe_is_not_allowed_for_trading(tmp_path: Path) -> None:
+    # 일봉은 대순환만 쓴다. 기존 매매 로직과 감시 스크립트는 분 캔들만 다룬다
+    with pytest.raises(ConfigError, match="timeframe must be one of"):
+        load_config(_write(tmp_path, _with(("timeframe",), "1d")))
+
+
+def test_grand_cycle_off_by_default(tmp_path: Path) -> None:
+    assert load_config(_write(tmp_path, FULL)).grand_cycle is None
+    assert load_config(REPO_CONFIG).grand_cycle is None
+
+
+def test_grand_cycle_is_read(tmp_path: Path) -> None:
+    value = {
+        "markets": ["KRW-BTC", "KRW-XRP"],
+        "ema": {"short": 4, "mid": 9, "long": 20},
+        "macd_signal": 7,
+        "stop_candles": 5,
+    }
+
+    config = load_config(_write(tmp_path, _with(("grand_cycle",), value)))
+
+    assert config.grand_cycle == GrandCycleSettings(
+        markets=("KRW-BTC", "KRW-XRP"), ema_short=4, ema_mid=9, ema_long=20, macd_signal=7, stop_candles=5
+    )
+
+
+def test_grand_cycle_defaults(tmp_path: Path) -> None:
+    config = load_config(_write(tmp_path, _with(("grand_cycle",), {"markets": ["KRW-BTC"]})))
+
+    cycle = config.grand_cycle
+    assert cycle is not None
+    assert (cycle.ema_short, cycle.ema_mid, cycle.ema_long) == (5, 8, 13)
+    assert (cycle.macd_signal, cycle.stop_candles) == (9, 10)
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ([], "grand_cycle must be a JSON object"),
+        ({}, "grand_cycle.markets must be a non-empty list"),
+        ({"markets": ["KRW-BTC", "KRW-BTC"]}, "grand_cycle.markets must not contain duplicates"),
+        ({"markets": ["KRW-BTC"], "stage": 6}, "unknown keys in grand_cycle"),
+        ({"markets": ["KRW-BTC"], "ema": {"short": 8, "mid": 5}}, "short < mid < long"),
+        ({"markets": ["KRW-BTC"], "ema": {"long": 200}}, "short < mid < long"),
+        ({"markets": ["KRW-BTC"], "macd_signal": 0}, "grand_cycle.macd_signal"),
+        ({"markets": ["KRW-BTC"], "stop_candles": 61}, "grand_cycle.stop_candles"),
+        ({"markets": ["KRW-BTC"], "stop_candles": 1.5}, "grand_cycle.stop_candles must be an integer"),
+    ],
+)
+def test_invalid_grand_cycle(tmp_path: Path, value: object, message: str) -> None:
+    with pytest.raises(ConfigError, match=message):
+        load_config(_write(tmp_path, _with(("grand_cycle",), value)))
+
+
+def test_grand_cycle_cannot_be_used_with_live(tmp_path: Path) -> None:
+    raw = {"timeframe": "30m", "markets": ["KRW-BTC"], "grand_cycle": {"markets": ["KRW-BTC"]}, "live": True}
+
+    with pytest.raises(ConfigError, match="paper only"):
+        load_config(_write(tmp_path, raw))

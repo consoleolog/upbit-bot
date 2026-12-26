@@ -58,6 +58,20 @@ _PAPER_TOTAL = """
     WHERE status = 'CLOSED'
 """
 
+_CYCLE_POSITIONS = """
+    SELECT m.symbol, c.status, c.entry_time, c.entry_price, c.stop_price, c.half_time, c.exit_time, c.exit_reason,
+           c.net_profit_rate
+    FROM cycle_position c JOIN market m USING (market_id)
+    ORDER BY c.entry_time DESC
+    LIMIT $1
+"""
+_CYCLE_TOTAL = """
+    SELECT count(*) AS trades, count(*) FILTER (WHERE net_profit_rate > 0) AS wins,
+           coalesce(sum(net_profit_rate), 0) AS rate_sum
+    FROM cycle_position
+    WHERE status = 'CLOSED'
+"""
+
 
 async def live_report(conn: asyncpg.Connection, limit: int) -> list[str]:
     """실거래 결과. 수익률은 매수·매도 수수료를 모두 뺀 값이다."""
@@ -108,6 +122,28 @@ async def paper_report(conn: asyncpg.Connection, limit: int) -> list[str]:
                 f"  {row['symbol']}  {row['exit_reason']}  {_percent(row['net_profit_rate'])}  "
                 f"{_time(row['entry_time'])} → {_time(row['exit_time'])}"
             )
+    return lines + await _cycle_lines(conn, limit)
+
+
+async def _cycle_lines(conn: asyncpg.Connection, limit: int) -> list[str]:
+    """대순환(일봉) 모의 결과. 시각은 판단한 일봉의 시작 시각이라 날짜만 보여 준다."""
+    total = await conn.fetchrow(_CYCLE_TOTAL)
+    lines = [
+        f"== 대순환 모의 포지션 (닫힌 것 {total['trades']}건, 수익 {total['wins']}건, "
+        f"수익률 합계 {_percent(total['rate_sum'])})"
+    ]
+    for row in await conn.fetch(_CYCLE_POSITIONS, limit):
+        half = "  절반 매도함" if row["half_time"] is not None else ""
+        if row["status"] == "OPEN":
+            lines.append(
+                f"  {row['symbol']}  보유 중{half}  매수가 {_won(row['entry_price'])}  "
+                f"손절가 {_won(row['stop_price'])}  매수 {_date(row['entry_time'])}"
+            )
+        else:
+            lines.append(
+                f"  {row['symbol']}  {row['exit_reason']}{half}  {_percent(row['net_profit_rate'])}  "
+                f"{_date(row['entry_time'])} → {_date(row['exit_time'])}"
+            )
     return lines
 
 
@@ -117,6 +153,10 @@ def _won(value: Decimal) -> str:
 
 def _percent(value: Decimal) -> str:
     return f"{value:+.3f}%"
+
+
+def _date(value: datetime) -> str:
+    return value.astimezone(KST).strftime("%Y-%m-%d")
 
 
 def _time(value: datetime) -> str:
